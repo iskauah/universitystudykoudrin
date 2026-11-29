@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="pt-PT">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Caderno — Ciclo de Estudo</title>
+    <meta
+      name="description"
+      content="Espaço local-first de estudo contínuo: Hoje, Plano, Material, Correção, Revisão, Desempenho e Sonho."
+    />
+    <meta property="og:title" content="Caderno — Ciclo de Estudo" />
+    <meta
+      property="og:description"
+      content="Espaço local-first de estudo contínuo: Hoje, Plano, Material, Correção, Revisão, Desempenho e Sonho."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..600;1,9..40,400&family=IBM+Plex+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem('caderno.ui.v1');
+          var theme = 'papel';
+          if (raw) {
+            var parsed = JSON.parse(raw);
+            if (parsed && ['papel', 'sepia', 'noite'].indexOf(parsed.theme) !== -1) {
+              theme = parsed.theme;
+            }
+          }
+          document.documentElement.setAttribute('data-theme', theme);
+          if (theme === 'noite') document.documentElement.classList.add('dark');
+        } catch (e) {
+          document.documentElement.setAttribute('data-theme', 'papel');
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

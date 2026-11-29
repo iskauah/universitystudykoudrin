@@ -5,16 +5,19 @@ import {
   ChevronLeft,
   ChevronRight,
   Plus,
+  Shuffle,
   Trash2,
 } from 'lucide-react';
 import { CadernoStore } from '../store/useCadernoStore';
 import {
   addDaysIso,
+  buildDailyInterleavedPlan,
   computePreExamTopicPriorities,
   diffDaysFromToday,
   formatDurationPt,
   formatRelativeDaysPt,
   formatShortDatePt,
+  getDayInterleavingSuggestion,
   getSessionSeconds,
   getTodayIso,
   toIsoDate,
@@ -37,6 +40,36 @@ export function PlanView({ store, onOpenNewTaskModal }: PlanViewProps) {
   const [mode, setMode] = useState<'agenda' | 'calendario'>('agenda');
   const [disciplineFilter, setDisciplineFilter] = useState<string>('all');
   const [showCompleted, setShowCompleted] = useState(false);
+
+  // Daily interleaving controls
+  const [interleaveBlockCount, setInterleaveBlockCount] = useState<3 | 4 | 5>(4);
+  const [interleaveRotation, setInterleaveRotation] = useState(0);
+  const [appliedSignature, setAppliedSignature] = useState<string | null>(null);
+
+  // Inline task completion with Zeigarnik next step
+  const [completingTaskId, setCompletingTaskId] = useState<string | null>(null);
+  const [taskNextStepDraft, setTaskNextStepDraft] = useState('');
+
+  const handleTaskCheckboxClick = (taskId: string, isCompleted: boolean) => {
+    if (isCompleted) {
+      store.toggleTaskComplete(taskId);
+      return;
+    }
+    if (completingTaskId === taskId) {
+      setCompletingTaskId(null);
+      setTaskNextStepDraft('');
+    } else {
+      setCompletingTaskId(taskId);
+      setTaskNextStepDraft('');
+    }
+  };
+
+  const handleConfirmTaskComplete = (e: React.FormEvent, taskId: string) => {
+    e.preventDefault();
+    store.completeTaskWithNextStep(taskId, taskNextStepDraft);
+    setCompletingTaskId(null);
+    setTaskNextStepDraft('');
+  };
 
   // Calendar state
   const [monthCursor, setMonthCursor] = useState(() => {
@@ -156,6 +189,46 @@ export function PlanView({ store, onOpenNewTaskModal }: PlanViewProps) {
   }, [store.academic.assessments, store.academic.tasks, disciplineFilter]);
 
   const selectedDayData = itemsByDate.get(selectedDayIso) ?? { assessments: [], tasks: [] };
+
+  const dailyInterleaved = useMemo(
+    () =>
+      buildDailyInterleavedPlan({
+        disciplines: store.academic.disciplines,
+        tasks: store.academic.tasks,
+        assessments: store.academic.assessments,
+        sessions: store.academic.sessions,
+        reviewItems: store.reviewItems,
+        blockCount: interleaveBlockCount,
+        defaultFocusMinutes: store.uiPrefs.defaultFocusMinutes,
+        primeTimeBlocks: store.uiPrefs.primeTimeBlocks,
+        rotationOffset: interleaveRotation,
+        todayIso,
+      }),
+    [
+      store.academic.disciplines,
+      store.academic.tasks,
+      store.academic.assessments,
+      store.academic.sessions,
+      store.reviewItems,
+      interleaveBlockCount,
+      store.uiPrefs.defaultFocusMinutes,
+      store.uiPrefs.primeTimeBlocks,
+      interleaveRotation,
+      todayIso,
+    ]
+  );
+
+  const interleaveConfigKey = `${interleaveBlockCount}:${interleaveRotation}`;
+
+  const selectedDayInterleaving = useMemo(
+    () =>
+      getDayInterleavingSuggestion(
+        selectedDayData.tasks,
+        store.academic.disciplines,
+        store.academic.assessments
+      ),
+    [selectedDayData.tasks, store.academic.disciplines, store.academic.assessments]
+  );
 
   const monthLabel = useMemo(() => {
     const str = new Intl.DateTimeFormat('pt-PT', {
@@ -277,6 +350,171 @@ export function PlanView({ store, onOpenNewTaskModal }: PlanViewProps) {
         </section>
       )}
 
+      {/* Daily Discipline Interleaving (anti-fatigue study sequence) */}
+      {store.academic.disciplines.length > 0 && (
+        <section
+          aria-label="Intercalação do dia"
+          className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+              <h2 className="text-sm font-semibold text-[var(--ink)]">Intercalação do dia</h2>
+              {dailyInterleaved.blocks.length > 0 && (
+                <span className="text-xs tabular-nums text-[var(--ink-3)]">
+                  {dailyInterleaved.blocks.length} blocos ·{' '}
+                  {formatDurationPt(dailyInterleaved.totalMinutes)} ·{' '}
+                  {dailyInterleaved.distinctDisciplines} disciplinas
+                </span>
+              )}
+              {dailyInterleaved.monotonyWarning && (
+                <span className="text-xs text-[var(--warn)]">
+                  · {dailyInterleaved.monotonyWarning}
+                </span>
+              )}
+            </div>
+
+            {dailyInterleaved.blocks.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <div
+                  role="group"
+                  aria-label="Blocos diários"
+                  className="inline-flex p-0.5 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border)]"
+                >
+                  {([3, 4, 5] as const).map((count) => (
+                    <button
+                      key={count}
+                      type="button"
+                      onClick={() => {
+                        setInterleaveBlockCount(count);
+                        setAppliedSignature(null);
+                      }}
+                      className={`px-2 py-0.5 text-[11px] font-mono-num rounded-md transition-colors whitespace-nowrap ${
+                        interleaveBlockCount === count
+                          ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs font-medium'
+                          : 'text-[var(--ink-3)] hover:text-[var(--ink)]'
+                      }`}
+                    >
+                      {count}
+                    </button>
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInterleaveRotation((r) => r + 1);
+                    setAppliedSignature(null);
+                  }}
+                  title="Alternar disciplina inicial"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--border)] text-xs text-[var(--ink-2)] hover:text-[var(--ink)] hover:border-[var(--border-strong)] transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Shuffle className="w-3 h-3" />
+                  Alternar
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    store.applyInterleavedPlanToToday(
+                      dailyInterleaved.blocks.map((b) => ({
+                        disciplineId: b.disciplineId,
+                        taskId: b.taskId,
+                        title: b.title,
+                        estimatedMinutes: b.estimatedMinutes,
+                        cognitiveLoad: b.cognitiveLoad,
+                      }))
+                    );
+                    setAppliedSignature(interleaveConfigKey);
+                  }}
+                  className={`inline-flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    appliedSignature === interleaveConfigKey
+                      ? 'bg-[var(--surface-subtle)] text-[var(--ok)] border border-[var(--border)]'
+                      : 'bg-[var(--accent)] text-white hover:opacity-90'
+                  }`}
+                >
+                  {appliedSignature === interleaveConfigKey ? (
+                    <>
+                      <Check className="w-3.5 h-3.5" />
+                      Aplicado em Hoje
+                    </>
+                  ) : (
+                    'Aplicar em Hoje'
+                  )}
+                </button>
+              </div>
+            )}
+          </div>
+
+          {dailyInterleaved.blocks.length === 0 ? (
+            <div className="flex items-center justify-between gap-3 text-xs text-[var(--ink-2)]">
+              <span>
+                Adicione uma segunda disciplina em Material para ativar a intercalação diária.
+              </span>
+              <button
+                type="button"
+                onClick={() => store.setActiveSection('material')}
+                className="font-medium text-[var(--accent)] hover:underline inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+              >
+                Material
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ) : (
+            <div
+              className={`grid grid-cols-1 sm:grid-cols-2 gap-3 ${
+                interleaveBlockCount === 3
+                  ? 'lg:grid-cols-3'
+                  : interleaveBlockCount === 5
+                  ? 'lg:grid-cols-5'
+                  : 'lg:grid-cols-4'
+              }`}
+            >
+              {dailyInterleaved.blocks.map((block) => (
+                <div
+                  key={`${block.order}-${block.disciplineId}`}
+                  className="p-3 rounded-lg border border-[var(--border)] bg-[var(--bg)]/50 hover:border-[var(--border-strong)] transition-colors flex flex-col justify-between gap-2.5 min-w-0"
+                >
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <div className="flex items-baseline gap-1.5 min-w-0">
+                        <span className="font-mono-num text-[11px] text-[var(--ink-3)] shrink-0">
+                          {String(block.order).padStart(2, '0')}
+                        </span>
+                        <span className="text-xs font-semibold text-[var(--ink)] truncate">
+                          {block.disciplineCode}
+                        </span>
+                      </div>
+                      <span className="font-mono-num text-[11px] text-[var(--ink-3)] shrink-0">
+                        {block.estimatedMinutes} min
+                      </span>
+                    </div>
+                    <p
+                      title={block.title}
+                      className="text-xs text-[var(--ink)] leading-snug truncate"
+                    >
+                      {block.title}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border)] text-[11px]">
+                    <span className="text-[var(--ink-3)] truncate">
+                      {block.isPrimeSlot ? `Horário nobre · ${block.reason}` : block.reason}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => store.focusDisciplineNow(block.disciplineId, block.taskId)}
+                      className="font-medium text-[var(--accent)] hover:underline whitespace-nowrap shrink-0"
+                    >
+                      Focar
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
       {mode === 'agenda' ? (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
           {/* Left: Tasks timeline (7 cols) */}
@@ -313,87 +551,133 @@ export function PlanView({ store, onOpenNewTaskModal }: PlanViewProps) {
                   const disc = disciplineMap.get(task.disciplineId);
                   const daysDiff = diffDaysFromToday(task.dueDate);
                   const isOverdue = !task.completed && daysDiff < 0;
+                  const isCompleting = completingTaskId === task.id && !task.completed;
 
                   return (
                     <div
                       key={task.id}
-                      className="px-4 py-3.5 flex items-start justify-between gap-3 hover:bg-[var(--surface-subtle)]/40 transition-colors"
+                      className="px-4 py-3.5 space-y-3 hover:bg-[var(--surface-subtle)]/40 transition-colors"
                     >
-                      <div className="flex items-start gap-3 min-w-0">
-                        <button
-                          type="button"
-                          onClick={() => store.toggleTaskComplete(task.id)}
-                          aria-label="Alternar conclusão"
-                          className={`mt-0.5 w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
-                            task.completed
-                              ? 'bg-[var(--ok)] border-[var(--ok)] text-white'
-                              : 'border-[var(--border-strong)] hover:border-[var(--accent)] bg-[var(--bg)]'
-                          }`}
-                        >
-                          {task.completed && <Check className="w-3.5 h-3.5" />}
-                        </button>
-                        <div className="min-w-0 space-y-1">
-                          <p
-                            className={`text-sm leading-snug ${
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-start gap-3 min-w-0">
+                          <button
+                            type="button"
+                            onClick={() => handleTaskCheckboxClick(task.id, task.completed)}
+                            aria-label={task.completed ? 'Marcar como por fazer' : 'Concluir tarefa'}
+                            className={`mt-0.5 w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
                               task.completed
-                                ? 'line-through text-[var(--ink-3)]'
-                                : 'text-[var(--ink)] font-medium'
+                                ? 'bg-[var(--ok)] border-[var(--ok)] text-white'
+                                : isCompleting
+                                ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                                : 'border-[var(--border-strong)] hover:border-[var(--accent)] bg-[var(--bg)]'
                             }`}
                           >
-                            {task.title}
-                          </p>
-                          <div className="text-xs text-[var(--ink-3)] flex flex-wrap items-center gap-x-2">
-                            {disc && <span>{disc.code}</span>}
-                            <span aria-hidden="true">·</span>
-                            <span
-                              className={`font-mono-num ${
-                                isOverdue ? 'text-[var(--err)] font-medium' : ''
+                            {task.completed && <Check className="w-3.5 h-3.5" />}
+                          </button>
+                          <div className="min-w-0 space-y-1">
+                            <p
+                              className={`text-sm leading-snug ${
+                                task.completed
+                                  ? 'line-through text-[var(--ink-3)]'
+                                  : 'text-[var(--ink)] font-medium'
                               }`}
                             >
-                              {formatShortDatePt(task.dueDate)} ({formatRelativeDaysPt(task.dueDate)})
-                            </span>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-mono-num">{task.estimatedMinutes} min</span>
-                            <span aria-hidden="true">·</span>
+                              {task.title}
+                            </p>
+                            <div className="text-xs text-[var(--ink-3)] flex flex-wrap items-center gap-x-2">
+                              {disc && <span>{disc.code}</span>}
+                              <span aria-hidden="true">·</span>
+                              <span
+                                className={`font-mono-num ${
+                                  isOverdue ? 'text-[var(--err)] font-medium' : ''
+                                }`}
+                              >
+                                {formatShortDatePt(task.dueDate)} ({formatRelativeDaysPt(task.dueDate)})
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono-num">{task.estimatedMinutes} min</span>
+                              <span aria-hidden="true">·</span>
+                              <button
+                                type="button"
+                                onClick={() => store.toggleTaskCognitiveLoad(task.id)}
+                                title="Alternar exigência cognitiva (Nobre / Leve)"
+                                className={`hover:text-[var(--ink)] transition-colors ${
+                                  (task.cognitiveLoad ?? 'nobre') === 'nobre' && !task.completed
+                                    ? 'text-[var(--ink-2)] font-medium'
+                                    : ''
+                                }`}
+                              >
+                                {(task.cognitiveLoad ?? 'nobre') === 'nobre' ? 'Nobre' : 'Leve'}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          {!task.completed && (
                             <button
                               type="button"
-                              onClick={() => store.toggleTaskCognitiveLoad(task.id)}
-                              title="Alternar exigência cognitiva (Nobre / Leve)"
-                              className={`hover:text-[var(--ink)] transition-colors ${
-                                (task.cognitiveLoad ?? 'nobre') === 'nobre' && !task.completed
-                                  ? 'text-[var(--ink-2)] font-medium'
-                                  : ''
+                              onClick={() => store.toggleTaskInToday(task.id)}
+                              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                                task.inToday
+                                  ? 'text-[var(--accent)] bg-[var(--accent-soft)]'
+                                  : 'text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)]'
                               }`}
                             >
-                              {(task.cognitiveLoad ?? 'nobre') === 'nobre' ? 'Nobre' : 'Leve'}
+                              {task.inToday ? 'Em Hoje' : 'Trazer p/ Hoje'}
                             </button>
-                          </div>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => store.deleteTask(task.id)}
+                            aria-label="Eliminar tarefa"
+                            className="p-1.5 rounded-md text-[var(--ink-3)] hover:text-[var(--err)] transition-colors"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1 shrink-0">
-                        {!task.completed && (
-                          <button
-                            type="button"
-                            onClick={() => store.toggleTaskInToday(task.id)}
-                            className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
-                              task.inToday
-                                ? 'text-[var(--accent)] bg-[var(--accent-soft)]'
-                                : 'text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)]'
-                            }`}
-                          >
-                            {task.inToday ? 'Em Hoje' : 'Trazer p/ Hoje'}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => store.deleteTask(task.id)}
-                          aria-label="Eliminar tarefa"
-                          className="p-1.5 rounded-md text-[var(--ink-3)] hover:text-[var(--err)] transition-colors"
+                      {isCompleting && (
+                        <form
+                          onSubmit={(e) => handleConfirmTaskComplete(e, task.id)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              setCompletingTaskId(null);
+                              setTaskNextStepDraft('');
+                            }
+                          }}
+                          className="pl-8 pt-2 border-t border-[var(--border)] flex flex-col sm:flex-row sm:items-center gap-2"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
+                          <input
+                            type="text"
+                            autoFocus
+                            value={taskNextStepDraft}
+                            onChange={(e) => setTaskNextStepDraft(e.target.value)}
+                            aria-label="Próximo passo imediato"
+                            placeholder="Próximo passo imediato (opcional)..."
+                            className="flex-1 text-xs px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)] placeholder:text-[var(--ink-3)] focus:outline-none focus:border-[var(--accent)]"
+                          />
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCompletingTaskId(null);
+                                setTaskNextStepDraft('');
+                              }}
+                              className="px-2.5 py-1.5 text-xs text-[var(--ink-3)] hover:text-[var(--ink)] transition-colors whitespace-nowrap"
+                            >
+                              Cancelar
+                            </button>
+                            <button
+                              type="submit"
+                              className="px-3 py-1.5 rounded-lg bg-[var(--ink)] text-[var(--surface)] text-xs font-medium hover:opacity-90 transition-opacity whitespace-nowrap"
+                            >
+                              Concluir
+                            </button>
+                          </div>
+                        </form>
+                      )}
                     </div>
                   );
                 })}
@@ -685,27 +969,95 @@ export function PlanView({ store, onOpenNewTaskModal }: PlanViewProps) {
                 {selectedDayData.tasks.length > 0 && (
                   <div className="space-y-2">
                     <div className="text-xs font-medium text-[var(--ink-3)]">Tarefas</div>
-                    {selectedDayData.tasks.map((t) => (
-                      <div
-                        key={t.id}
-                        className="py-2 border-b border-[var(--border)] last:border-b-0 flex items-start justify-between gap-2"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => store.toggleTaskComplete(t.id)}
-                          className={`text-left text-sm ${
-                            t.completed
-                              ? 'line-through text-[var(--ink-3)]'
-                              : 'text-[var(--ink)]'
-                          }`}
+                    {selectedDayData.tasks.map((t) => {
+                      const isCompleting = completingTaskId === t.id && !t.completed;
+                      return (
+                        <div
+                          key={t.id}
+                          className="py-2 border-b border-[var(--border)] last:border-b-0 space-y-2"
                         >
-                          {t.title}
-                        </button>
-                        <span className="font-mono-num text-xs text-[var(--ink-3)] shrink-0">
-                          {t.estimatedMinutes}m
-                        </span>
-                      </div>
-                    ))}
+                          <div className="flex items-start justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleTaskCheckboxClick(t.id, t.completed)}
+                              className={`text-left text-sm ${
+                                t.completed
+                                  ? 'line-through text-[var(--ink-3)]'
+                                  : 'text-[var(--ink)]'
+                              }`}
+                            >
+                              {t.title}
+                            </button>
+                            <span className="font-mono-num text-xs text-[var(--ink-3)] shrink-0">
+                              {t.estimatedMinutes}m
+                            </span>
+                          </div>
+                          {isCompleting && (
+                            <form
+                              onSubmit={(e) => handleConfirmTaskComplete(e, t.id)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') {
+                                  setCompletingTaskId(null);
+                                  setTaskNextStepDraft('');
+                                }
+                              }}
+                              className="space-y-1.5"
+                            >
+                              <input
+                                type="text"
+                                autoFocus
+                                value={taskNextStepDraft}
+                                onChange={(e) => setTaskNextStepDraft(e.target.value)}
+                                aria-label="Próximo passo imediato"
+                                placeholder="Próximo passo imediato (opcional)..."
+                                className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)] placeholder:text-[var(--ink-3)] focus:outline-none focus:border-[var(--accent)]"
+                              />
+                              <div className="flex items-center justify-end gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setCompletingTaskId(null);
+                                    setTaskNextStepDraft('');
+                                  }}
+                                  className="text-xs text-[var(--ink-3)] hover:text-[var(--ink)]"
+                                >
+                                  Cancelar
+                                </button>
+                                <button
+                                  type="submit"
+                                  className="px-2.5 py-1 rounded-md bg-[var(--ink)] text-[var(--surface)] text-xs font-medium hover:opacity-90"
+                                >
+                                  Concluir
+                                </button>
+                              </div>
+                            </form>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {selectedDayInterleaving && (
+                  <div className="pt-3 border-t border-[var(--border)] flex items-center justify-between gap-2 text-xs">
+                    <span className="text-[var(--ink-2)] min-w-0">
+                      <span className="text-[var(--warn)]">
+                        Só {selectedDayInterleaving.repeatedDiscipline.code}
+                      </span>{' '}
+                      · intercalar com {selectedDayInterleaving.alternativeDiscipline.code}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenNewTaskModal({
+                          dueDate: selectedDayIso,
+                          disciplineId: selectedDayInterleaving.alternativeDiscipline.id,
+                        })
+                      }
+                      className="font-medium text-[var(--accent)] hover:underline whitespace-nowrap shrink-0"
+                    >
+                      + {selectedDayInterleaving.alternativeDiscipline.code}
+                    </button>
                   </div>
                 )}
               </div>

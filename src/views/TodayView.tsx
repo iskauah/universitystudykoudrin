@@ -16,14 +16,15 @@ import {
   formatDurationPt,
   formatDurationSecondsPt,
   formatLongDatePt,
+  formatPrimeTimeRange,
   formatRelativeDaysPt,
+  getActivePrimeTimeBlock,
+  getNextPrimeTimeBlock,
   getSessionSeconds,
   getTodayIso,
-  isWithinPrimeTime,
-  PRIME_TIME_CONFIG,
   toIsoDate,
 } from '../store/helpers';
-import { StudyMode } from '../store/types';
+import { CognitiveLoad, StudyMode } from '../store/types';
 
 interface TodayViewProps {
   store: CadernoStore;
@@ -57,12 +58,18 @@ const INTERRUPTION_REASONS = [
 export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
   const todayIso = getTodayIso();
   const [quickTitle, setQuickTitle] = useState('');
+  const [quickCognitiveLoad, setQuickCognitiveLoad] = useState<CognitiveLoad>('nobre');
   const [sessionNote, setSessionNote] = useState('');
   const [sessionNextStep, setSessionNextStep] = useState('');
+  const [manualNextStep, setManualNextStep] = useState('');
   const [showManualLog, setShowManualLog] = useState(false);
+  const [showFinishDrawer, setShowFinishDrawer] = useState(false);
+  const [markTaskDoneOnFinish, setMarkTaskDoneOnFinish] = useState(false);
   const [showInterruptDrawer, setShowInterruptDrawer] = useState(false);
   const [interruptReason, setInterruptReason] = useState<string>(INTERRUPTION_REASONS[0]);
   const [interruptNote, setInterruptNote] = useState('');
+  const [completingTaskId, setCompletingTaskId] = useState<string | null>(null);
+  const [taskNextStepDraft, setTaskNextStepDraft] = useState('');
   const [pickerOpen, setPickerOpen] = useState(false);
   const [manualMinutes, setManualMinutes] = useState(30);
   const [manualDisciplineId, setManualDisciplineId] = useState(
@@ -81,7 +88,7 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
         return;
       }
-      if (e.code === 'Space' && !showInterruptDrawer) {
+      if (e.code === 'Space' && !showInterruptDrawer && !showFinishDrawer) {
         e.preventDefault();
         store.toggleTimerRunning();
       } else if (e.key.toLowerCase() === 'n') {
@@ -91,7 +98,7 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [store.toggleTimerRunning, showInterruptDrawer]);
+  }, [store.toggleTimerRunning, showInterruptDrawer, showFinishDrawer]);
 
   useEffect(() => {
     if (!pickerOpen) return;
@@ -121,7 +128,15 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
     [store.academic.assessments]
   );
 
-  const inPrimeTime = isWithinPrimeTime(store.uiPrefs.primeTimeWindow);
+  const activePrimeBlock = useMemo(
+    () => getActivePrimeTimeBlock(store.uiPrefs.primeTimeBlocks),
+    [store.uiPrefs.primeTimeBlocks]
+  );
+  const nextPrimeInfo = useMemo(
+    () => (activePrimeBlock ? null : getNextPrimeTimeBlock(store.uiPrefs.primeTimeBlocks)),
+    [activePrimeBlock, store.uiPrefs.primeTimeBlocks]
+  );
+  const inPrimeTime = activePrimeBlock !== null;
 
   const todayTasks = useMemo(() => {
     return store.academic.tasks
@@ -140,6 +155,10 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
 
   const pendingTodayTasks = todayTasks.filter((t) => !t.completed);
   const completedTodayTasks = todayTasks.filter((t) => t.completed);
+  const suggestedNobleTask = useMemo(
+    () => pendingTodayTasks.find((t) => (t.cognitiveLoad ?? 'nobre') === 'nobre') ?? null,
+    [pendingTodayTasks]
+  );
   const todayCompletionPct =
     todayTasks.length > 0
       ? Math.round((completedTodayTasks.length / todayTasks.length) * 100)
@@ -188,28 +207,52 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
       dueDate: todayIso,
       estimatedMinutes: 30,
       inToday: true,
+      cognitiveLoad: quickCognitiveLoad,
     });
     setQuickTitle('');
     showTempFeedback('Tarefa adicionada a Hoje.');
   };
 
-  const handleFinishSession = () => {
+  const handleOpenFinishDrawer = () => {
+    store.pauseTimer();
+    setShowInterruptDrawer(false);
+    setMarkTaskDoneOnFinish(false);
+    setShowFinishDrawer(true);
+  };
+
+  const handleConfirmFinishSession = (e: React.FormEvent) => {
+    e.preventDefault();
     const secs = store.finishAndLogTimer({
       note: sessionNote,
       nextStep: sessionNextStep,
+      completeSelectedTask: markTaskDoneOnFinish,
     });
     setSessionNote('');
     setSessionNextStep('');
+    setMarkTaskDoneOnFinish(false);
+    setShowFinishDrawer(false);
     setShowInterruptDrawer(false);
-    if (secs <= 0) {
+    if (secs <= 0 && !markTaskDoneOnFinish) {
       showTempFeedback('Sessão demasiado curta — nenhum tempo registado.');
       return;
     }
-    showTempFeedback(`Sessão de ${formatDurationSecondsPt(secs)} registada.`);
+    showTempFeedback(
+      secs > 0
+        ? `Sessão de ${formatDurationSecondsPt(secs)} registada.`
+        : 'Tarefa concluída.'
+    );
+  };
+
+  const handleResumeFromFinish = () => {
+    setShowFinishDrawer(false);
+    if (!store.timer.isRunning) {
+      store.toggleTimerRunning();
+    }
   };
 
   const handleOpenInterruption = () => {
     store.pauseTimer();
+    setShowFinishDrawer(false);
     setShowInterruptDrawer(true);
   };
 
@@ -230,6 +273,7 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
     setSessionNote('');
     setSessionNextStep('');
     setInterruptNote('');
+    setShowFinishDrawer(false);
     setShowInterruptDrawer(false);
     if (secs <= 0) {
       showTempFeedback('Sessão interrompida antes de acumular tempo registável.');
@@ -256,10 +300,39 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
       durationMinutes: manualMinutes,
       durationSeconds: manualMinutes * 60,
       note: sessionNote,
+      nextStep: manualNextStep,
     });
     setSessionNote('');
+    setManualNextStep('');
     setShowManualLog(false);
     showTempFeedback(`Registo de ${formatDurationPt(manualMinutes)} guardado.`);
+  };
+
+  const handleTaskCheckboxClick = (taskId: string, isCompleted: boolean) => {
+    if (isCompleted) {
+      store.toggleTaskComplete(taskId);
+      return;
+    }
+    if (completingTaskId === taskId) {
+      setCompletingTaskId(null);
+      setTaskNextStepDraft('');
+    } else {
+      setCompletingTaskId(taskId);
+      setTaskNextStepDraft('');
+    }
+  };
+
+  const handleConfirmTaskComplete = (e: React.FormEvent, taskId: string) => {
+    e.preventDefault();
+    const trimmed = taskNextStepDraft.trim();
+    store.completeTaskWithNextStep(taskId, trimmed);
+    setCompletingTaskId(null);
+    setTaskNextStepDraft('');
+    showTempFeedback(
+      trimmed
+        ? 'Tarefa concluída · próximo passo guardado.'
+        : 'Tarefa concluída.'
+    );
   };
 
   const isBreakPhase = store.timer.phase === 'break';
@@ -288,13 +361,67 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
 
   const activeTask = store.academic.tasks.find((t) => t.id === store.timer.selectedTaskId);
   const activeDiscipline = disciplineMap.get(store.timer.selectedDisciplineId);
+
+  // Unified Zeigarnik restart cues from both concluded focus sessions and completed tasks
+  const zeigarnikCues = useMemo(() => {
+    const latestByDisc = new Map<
+      string,
+      {
+        disciplineId: string;
+        disciplineCode: string;
+        nextStep: string;
+        sourceLabel: string;
+        timestamp: string;
+      }
+    >();
+
+    for (const s of store.academic.sessions) {
+      const text = s.nextStep?.trim();
+      if (!text) continue;
+      const existing = latestByDisc.get(s.disciplineId);
+      if (!existing || s.startedAt > existing.timestamp) {
+        const disc = disciplineMap.get(s.disciplineId);
+        latestByDisc.set(s.disciplineId, {
+          disciplineId: s.disciplineId,
+          disciplineCode: disc?.code ?? '—',
+          nextStep: text,
+          sourceLabel: 'Foco',
+          timestamp: s.startedAt,
+        });
+      }
+    }
+
+    for (const t of store.academic.tasks) {
+      if (!t.completed) continue;
+      const text = t.nextStep?.trim();
+      if (!text) continue;
+      const ts = t.completedAt ?? `${t.dueDate}T00:00:00.000Z`;
+      const existing = latestByDisc.get(t.disciplineId);
+      if (!existing || ts > existing.timestamp) {
+        const disc = disciplineMap.get(t.disciplineId);
+        latestByDisc.set(t.disciplineId, {
+          disciplineId: t.disciplineId,
+          disciplineCode: disc?.code ?? '—',
+          nextStep: text,
+          sourceLabel: t.title,
+          timestamp: ts,
+        });
+      }
+    }
+
+    return Array.from(latestByDisc.values())
+      .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+      .slice(0, 3);
+  }, [store.academic.sessions, store.academic.tasks, disciplineMap]);
+
   const latestNextStep = useMemo(() => {
     if (!store.timer.selectedDisciplineId) return null;
-    const match = store.academic.sessions.find(
-      (s) => s.disciplineId === store.timer.selectedDisciplineId && Boolean(s.nextStep?.trim())
+    const match = zeigarnikCues.find(
+      (c) => c.disciplineId === store.timer.selectedDisciplineId
     );
     return match?.nextStep ?? null;
-  }, [store.academic.sessions, store.timer.selectedDisciplineId]);
+  }, [zeigarnikCues, store.timer.selectedDisciplineId]);
+
   const dialOffset = DIAL_CIRCUMFERENCE * (1 - progressRatio);
   const elapsedLabel = formatDurationSecondsPt(store.timer.elapsedSeconds);
 
@@ -525,8 +652,8 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
             </div>
             )}
 
-            {/* Hemingway resume cue (previous session's nextStep for this discipline) */}
-            {!isBreakPhase && latestNextStep && (
+            {/* Zeigarnik resume cue inline inside Focus card only while actively focusing (avoids duplication with idle summary) */}
+            {store.timer.hasStarted && !isBreakPhase && latestNextStep && (
               <div className="flex items-center justify-between gap-3 text-xs text-[var(--ink-2)] -mt-2">
                 <p className="truncate">
                   <span className="text-[var(--ink-3)]">Retomar: </span>
@@ -550,6 +677,7 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
                   type="button"
                   onClick={() => {
                     setShowInterruptDrawer(false);
+                    setShowFinishDrawer(false);
                     store.toggleTimerRunning();
                   }}
                   className={`inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
@@ -584,10 +712,18 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
                     <>
                       <button
                         type="button"
-                        onClick={handleFinishSession}
-                        className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl border border-[var(--border)] bg-[var(--bg)] text-sm font-medium text-[var(--ink)] hover:border-[var(--border-strong)] transition-colors whitespace-nowrap shrink-0"
+                        onClick={handleOpenFinishDrawer}
+                        className={`inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl border text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
+                          showFinishDrawer
+                            ? 'border-[var(--ink)] bg-[var(--ink)] text-[var(--surface)]'
+                            : 'border-[var(--border)] bg-[var(--bg)] text-[var(--ink)] hover:border-[var(--border-strong)]'
+                        }`}
                       >
-                        <Check className="w-4 h-4 text-[var(--ok)]" />
+                        <Check
+                          className={`w-4 h-4 ${
+                            showFinishDrawer ? 'text-[var(--surface)]' : 'text-[var(--ok)]'
+                          }`}
+                        />
                         Concluir
                       </button>
 
@@ -607,6 +743,7 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
                         type="button"
                         onClick={() => {
                           setShowInterruptDrawer(false);
+                          setShowFinishDrawer(false);
                           store.resetTimer();
                         }}
                         aria-label="Reiniciar"
@@ -692,13 +829,13 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
               )}
             </div>
 
-            {/* Quiet inline Hemingway nextStep field only while focus session is active/paused */}
-            {store.timer.hasStarted && !isBreakPhase && !showInterruptDrawer && (
+            {/* Quiet inline Zeigarnik nextStep field while focus session is running */}
+            {store.timer.hasStarted && !isBreakPhase && !showInterruptDrawer && !showFinishDrawer && (
               <input
                 type="text"
                 value={sessionNextStep}
                 onChange={(e) => setSessionNextStep(e.target.value)}
-                placeholder="Próximo passo ao retomar (opcional)..."
+                placeholder="Próximo passo imediato ao retomar (opcional)..."
                 className="w-full text-sm px-0 py-1.5 border-b border-[var(--border)] bg-transparent text-[var(--ink)] placeholder:text-[var(--ink-3)] focus:outline-none focus:border-[var(--accent)]"
               />
             )}
@@ -731,6 +868,106 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
               </button>
             </div>
           </div>
+        )}
+
+        {/* Automatic Prime Time suggestion for the top pending Noble task */}
+        {!store.timer.showBreakOffer &&
+          !store.timer.hasStarted &&
+          !isBreakPhase &&
+          activePrimeBlock &&
+          suggestedNobleTask &&
+          store.timer.selectedTaskId !== suggestedNobleTask.id && (
+            <div className="px-6 sm:px-8 py-3 border-t border-[var(--border)] bg-[var(--bg)]/45 rounded-b-2xl flex items-center justify-between gap-3 text-xs">
+              <p className="min-w-0 truncate text-[var(--ink-2)]">
+                <span className="font-mono-num text-[var(--accent)]">
+                  Horário nobre ({formatPrimeTimeRange(activePrimeBlock)})
+                </span>
+                <span aria-hidden="true"> · </span>
+                <span className="text-[var(--ink)] font-medium">
+                  {suggestedNobleTask.title}
+                </span>
+              </p>
+              <button
+                type="button"
+                onClick={() => store.selectTimerTask(suggestedNobleTask.id)}
+                className="font-medium text-[var(--accent)] hover:underline whitespace-nowrap shrink-0"
+              >
+                Focar
+              </button>
+            </div>
+          )}
+
+        {/* Progressive disclosure: Conclude Focus Session with Zeigarnik Next Step */}
+        {showFinishDrawer && store.timer.hasStarted && !isBreakPhase && (
+          <form
+            onSubmit={handleConfirmFinishSession}
+            className="px-6 sm:px-8 py-5 border-t border-[var(--border)] bg-[var(--bg)]/55 rounded-b-2xl space-y-4"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="text-sm font-medium text-[var(--ink)]">
+                  Concluir foco
+                </div>
+                <p className="text-xs text-[var(--ink-2)] mt-0.5 tabular-nums">
+                  Acumulado: <span className="font-medium text-[var(--ink)]">{elapsedLabel}</span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowFinishDrawer(false)}
+                aria-label="Fechar painel de conclusão"
+                className="p-1 text-[var(--ink-3)] hover:text-[var(--ink)]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <label className="block space-y-1.5">
+              <span className="block text-xs text-[var(--ink-3)]">
+                Próximo passo imediato
+              </span>
+              <input
+                type="text"
+                autoFocus
+                value={sessionNextStep}
+                onChange={(e) => setSessionNextStep(e.target.value)}
+                placeholder="Ex.: Resolver alínea 2.b ou rever teorema na p. 42..."
+                className="w-full text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)] placeholder:text-[var(--ink-3)] focus:outline-none focus:border-[var(--accent)]"
+              />
+            </label>
+
+            {activeTask && !activeTask.completed && (
+              <label className="inline-flex items-center gap-2 text-xs text-[var(--ink-2)] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={markTaskDoneOnFinish}
+                  onChange={(e) => setMarkTaskDoneOnFinish(e.target.checked)}
+                  className="rounded border-[var(--border-strong)] accent-[var(--accent)]"
+                />
+                <span>
+                  Marcar <span className="text-[var(--ink)] font-medium">{activeTask.title}</span> como concluída
+                </span>
+              </label>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <button
+                type="button"
+                onClick={handleResumeFromFinish}
+                className="text-xs font-medium text-[var(--ink-2)] hover:text-[var(--ink)] transition-colors whitespace-nowrap"
+              >
+                Retomar foco
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-lg bg-[var(--ink)] text-[var(--surface)] text-xs font-medium hover:opacity-90 transition-opacity whitespace-nowrap"
+              >
+                {store.timer.elapsedSeconds > 0
+                  ? `Guardar ${elapsedLabel}`
+                  : 'Encerrar foco'}
+              </button>
+            </div>
+          </form>
         )}
 
         {/* Progressive disclosure: Register Interruption & Save Elapsed Focus Time */}
@@ -794,7 +1031,7 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
                 type="text"
                 value={sessionNextStep}
                 onChange={(e) => setSessionNextStep(e.target.value)}
-                placeholder="Próximo passo ao retomar (opcional)"
+                placeholder="Próximo passo imediato (opcional)"
                 className="w-full text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)] placeholder:text-[var(--ink-3)]"
               />
             </div>
@@ -839,7 +1076,7 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
               </button>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
-              <label className="sm:col-span-5 block">
+              <label className="sm:col-span-4 block">
                 <span className="block text-xs text-[var(--ink-3)] mb-1">Disciplina</span>
                 <select
                   value={manualDisciplineId}
@@ -864,12 +1101,14 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
                   className="w-full font-mono-num text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)]"
                 />
               </label>
-              <label className="sm:col-span-3 block">
-                <span className="block text-xs text-[var(--ink-3)] mb-1">Nota</span>
+              <label className="sm:col-span-4 block">
+                <span className="block text-xs text-[var(--ink-3)] mb-1">
+                  Próximo passo imediato
+                </span>
                 <input
                   type="text"
-                  value={sessionNote}
-                  onChange={(e) => setSessionNote(e.target.value)}
+                  value={manualNextStep}
+                  onChange={(e) => setManualNextStep(e.target.value)}
                   placeholder="Opcional"
                   className="w-full text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)]"
                 />
@@ -886,6 +1125,67 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
           </form>
         )}
       </section>
+
+      {/* Zeigarnik Restart Summary: visible when idle / after ending focus */}
+      {!store.timer.hasStarted && !isBreakPhase && zeigarnikCues.length > 0 && (
+        <section
+          aria-label="Próximo passo imediato"
+          className="rounded-xl border border-[var(--border)] bg-[var(--surface)] divide-y divide-[var(--border)]"
+        >
+          <div className="px-4 sm:px-5 py-2.5 flex items-center justify-between gap-3">
+            <h2 className="text-xs font-medium text-[var(--ink-3)]">
+              Próximo passo imediato
+            </h2>
+            <span className="text-[11px] text-[var(--ink-3)]">Retoma rápida</span>
+          </div>
+          {zeigarnikCues.map((cue) => (
+            <div
+              key={cue.disciplineId}
+              className="px-4 sm:px-5 py-3 flex items-center justify-between gap-4"
+            >
+              <div className="min-w-0 space-y-0.5">
+                <p className="text-sm text-[var(--ink)] leading-snug">
+                  {cue.nextStep}
+                </p>
+                <div className="text-xs text-[var(--ink-3)] flex items-center gap-1.5 truncate">
+                  <span className="font-medium text-[var(--ink-2)]">
+                    {cue.disciplineCode}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="truncate">{cue.sourceLabel}</span>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const pendingForDisc = pendingTodayTasks.find(
+                      (t) => t.disciplineId === cue.disciplineId
+                    );
+                    if (pendingForDisc) {
+                      store.selectTimerTask(pendingForDisc.id);
+                    } else {
+                      store.selectTimerDiscipline(cue.disciplineId);
+                    }
+                    store.dismissBreakOffer();
+                  }}
+                  className="text-xs font-medium text-[var(--accent)] hover:underline whitespace-nowrap"
+                >
+                  Retomar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => store.clearDisciplineNextStep(cue.disciplineId)}
+                  aria-label="Dispensar próximo passo"
+                  className="p-1 rounded-md text-[var(--ink-3)] hover:text-[var(--ink)] transition-colors"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          ))}
+        </section>
+      )}
 
       {/* Today's Task Queue */}
       <section aria-label="Tarefas de hoje" className="space-y-4">
@@ -904,10 +1204,17 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
                   {pendingTodayTasks.length === 1 ? 'pendente' : 'pendentes'}
                 </span>
               )}
-              {inPrimeTime && (
-                <span className="text-xs text-[var(--ink-3)]">
-                  · Horário nobre ({PRIME_TIME_CONFIG[store.uiPrefs.primeTimeWindow].label})
+              {activePrimeBlock ? (
+                <span className="text-xs font-mono-num text-[var(--accent)]">
+                  · Horário nobre ({formatPrimeTimeRange(activePrimeBlock)})
                 </span>
+              ) : (
+                nextPrimeInfo && (
+                  <span className="text-xs font-mono-num text-[var(--ink-3)]">
+                    · Próximo horário nobre: {nextPrimeInfo.isToday ? '' : 'amanhã '}
+                    {formatPrimeTimeRange(nextPrimeInfo.block)}
+                  </span>
+                )
               )}
             </div>
 
@@ -962,6 +1269,16 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
             className="flex-1 text-sm px-3.5 py-2.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)] placeholder:text-[var(--ink-3)]"
           />
           <button
+            type="button"
+            onClick={() =>
+              setQuickCognitiveLoad((prev) => (prev === 'nobre' ? 'leve' : 'nobre'))
+            }
+            title="Exigência cognitiva da nova tarefa"
+            className="px-3 py-2.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-xs font-medium text-[var(--ink-2)] hover:text-[var(--ink)] hover:border-[var(--border-strong)] transition-colors whitespace-nowrap shrink-0"
+          >
+            {quickCognitiveLoad === 'nobre' ? 'Nobre' : 'Leve'}
+          </button>
+          <button
             type="submit"
             disabled={!quickTitle.trim()}
             className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-sm font-medium text-[var(--ink)] hover:border-[var(--border-strong)] disabled:opacity-45 transition-colors whitespace-nowrap shrink-0"
@@ -990,100 +1307,167 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
               const disc = disciplineMap.get(task.disciplineId);
               const ass = task.assessmentId ? assessmentMap.get(task.assessmentId) : null;
               const isFocused = store.timer.selectedTaskId === task.id;
+              const isCompleting = completingTaskId === task.id && !task.completed;
 
               return (
                 <div
                   key={task.id}
-                  className="px-4 sm:px-5 py-3.5 flex items-start justify-between gap-4 hover:bg-[var(--surface-subtle)]/40 transition-colors"
+                  className="px-4 sm:px-5 py-3.5 space-y-3 hover:bg-[var(--surface-subtle)]/40 transition-colors"
                 >
-                  <div className="flex items-start gap-3 min-w-0">
-                    <button
-                      type="button"
-                      onClick={() => store.toggleTaskComplete(task.id)}
-                      aria-label={
-                        task.completed ? 'Marcar como por fazer' : 'Marcar como concluída'
-                      }
-                      className={`mt-0.5 w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
-                        task.completed
-                          ? 'bg-[var(--ok)] border-[var(--ok)] text-white'
-                          : 'border-[var(--border-strong)] hover:border-[var(--accent)] bg-[var(--bg)]'
-                      }`}
-                    >
-                      {task.completed && <Check className="w-3.5 h-3.5" />}
-                    </button>
-
-                    <div className="min-w-0 space-y-1">
-                      <p
-                        className={`text-sm leading-snug ${
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="flex items-start gap-3 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => handleTaskCheckboxClick(task.id, task.completed)}
+                        aria-label={
+                          task.completed ? 'Marcar como por fazer' : 'Concluir tarefa'
+                        }
+                        className={`mt-0.5 w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
                           task.completed
-                            ? 'line-through text-[var(--ink-3)]'
-                            : 'text-[var(--ink)] font-medium'
+                            ? 'bg-[var(--ok)] border-[var(--ok)] text-white'
+                            : isCompleting
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                            : 'border-[var(--border-strong)] hover:border-[var(--accent)] bg-[var(--bg)]'
                         }`}
                       >
-                        {task.title}
-                      </p>
-                      <div className="text-xs text-[var(--ink-3)] flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                        {disc && <span>{disc.name}</span>}
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono-num">{task.estimatedMinutes} min</span>
-                        <span aria-hidden="true">·</span>
-                        <button
-                          type="button"
-                          onClick={() => store.toggleTaskCognitiveLoad(task.id)}
-                          title="Alternar exigência cognitiva (Nobre / Leve)"
-                          className={`hover:text-[var(--ink)] transition-colors ${
-                            (task.cognitiveLoad ?? 'nobre') === 'nobre' && !task.completed
-                              ? 'text-[var(--ink-2)] font-medium'
-                              : ''
+                        {task.completed && <Check className="w-3.5 h-3.5" />}
+                      </button>
+
+                      <div className="min-w-0 space-y-1">
+                        <p
+                          className={`text-sm leading-snug ${
+                            task.completed
+                              ? 'line-through text-[var(--ink-3)]'
+                              : 'text-[var(--ink)] font-medium'
                           }`}
                         >
-                          {(task.cognitiveLoad ?? 'nobre') === 'nobre' ? 'Nobre' : 'Leve'}
-                        </button>
-                        {ass && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span>{ass.title}</span>
-                          </>
-                        )}
-                        {task.linkedErrorKey && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <button
-                              type="button"
-                              onClick={() => store.navigateToReview(task.linkedErrorKey)}
-                              className="text-[var(--accent)] hover:underline"
-                            >
-                              Abrir erro na Revisão
-                            </button>
-                          </>
-                        )}
+                          {task.title}
+                        </p>
+                        <div className="text-xs text-[var(--ink-3)] flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                          {disc && <span>{disc.name}</span>}
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono-num">{task.estimatedMinutes} min</span>
+                          <span aria-hidden="true">·</span>
+                          <button
+                            type="button"
+                            onClick={() => store.toggleTaskCognitiveLoad(task.id)}
+                            title="Alternar exigência cognitiva (Nobre / Leve)"
+                            className={`hover:text-[var(--ink)] transition-colors ${
+                              (task.cognitiveLoad ?? 'nobre') === 'nobre' && !task.completed
+                                ? activePrimeBlock
+                                  ? 'text-[var(--accent)] font-medium'
+                                  : 'text-[var(--ink-2)] font-medium'
+                                : ''
+                            }`}
+                          >
+                            {(task.cognitiveLoad ?? 'nobre') === 'nobre' ? 'Nobre' : 'Leve'}
+                          </button>
+                          {!task.completed && (task.cognitiveLoad ?? 'nobre') === 'nobre' && (
+                            <>
+                              {activePrimeBlock ? (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="text-[var(--accent)]">sugerida agora</span>
+                                </>
+                              ) : (
+                                nextPrimeInfo && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="font-mono-num">
+                                      p/ {formatPrimeTimeRange(nextPrimeInfo.block)}
+                                    </span>
+                                  </>
+                                )
+                              )}
+                            </>
+                          )}
+                          {ass && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>{ass.title}</span>
+                            </>
+                          )}
+                          {task.linkedErrorKey && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <button
+                                type="button"
+                                onClick={() => store.navigateToReview(task.linkedErrorKey)}
+                                className="text-[var(--accent)] hover:underline"
+                              >
+                                Abrir erro na Revisão
+                              </button>
+                            </>
+                          )}
+                        </div>
                       </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {!task.completed && (
+                        <button
+                          type="button"
+                          onClick={() => store.selectTimerTask(task.id)}
+                          className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                            isFocused
+                              ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                              : 'text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)]'
+                          }`}
+                        >
+                          {isFocused ? 'Selecionada' : 'Focar'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => store.deleteTask(task.id)}
+                        aria-label="Remover tarefa"
+                        className="p-1.5 rounded-md text-[var(--ink-3)] hover:text-[var(--err)] transition-colors"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {!task.completed && (
-                      <button
-                        type="button"
-                        onClick={() => store.selectTimerTask(task.id)}
-                        className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
-                          isFocused
-                            ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                            : 'text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)]'
-                        }`}
-                      >
-                        {isFocused ? 'Selecionada' : 'Focar'}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => store.deleteTask(task.id)}
-                      aria-label="Remover tarefa"
-                      className="p-1.5 rounded-md text-[var(--ink-3)] hover:text-[var(--err)] transition-colors"
+                  {isCompleting && (
+                    <form
+                      onSubmit={(e) => handleConfirmTaskComplete(e, task.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') {
+                          setCompletingTaskId(null);
+                          setTaskNextStepDraft('');
+                        }
+                      }}
+                      className="pl-8 pt-2 border-t border-[var(--border)] flex flex-col sm:flex-row sm:items-center gap-2"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
+                      <input
+                        type="text"
+                        autoFocus
+                        value={taskNextStepDraft}
+                        onChange={(e) => setTaskNextStepDraft(e.target.value)}
+                        aria-label="Próximo passo imediato"
+                        placeholder="Próximo passo imediato (opcional)..."
+                        className="flex-1 text-xs px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)] placeholder:text-[var(--ink-3)] focus:outline-none focus:border-[var(--accent)]"
+                      />
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCompletingTaskId(null);
+                            setTaskNextStepDraft('');
+                          }}
+                          className="px-2.5 py-1.5 text-xs text-[var(--ink-3)] hover:text-[var(--ink)] transition-colors whitespace-nowrap"
+                        >
+                          Cancelar
+                        </button>
+                        <button
+                          type="submit"
+                          className="px-3 py-1.5 rounded-lg bg-[var(--ink)] text-[var(--surface)] text-xs font-medium hover:opacity-90 transition-opacity whitespace-nowrap"
+                        >
+                          Concluir
+                        </button>
+                      </div>
+                    </form>
+                  )}
                 </div>
               );
             })}

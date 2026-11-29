@@ -1,13 +1,23 @@
 import React, { useRef, useState } from 'react';
-import { Download, RotateCcw, Trash2, Upload, Volume2, VolumeX } from 'lucide-react';
+import { Download, Plus, RotateCcw, Trash2, Upload, Volume2, VolumeX, X } from 'lucide-react';
 import { CadernoStore } from '../store/useCadernoStore';
-import { PRIME_TIME_CONFIG } from '../store/helpers';
+import { formatPrimeTimeRange, getActivePrimeTimeBlock } from '../store/helpers';
 import { playSubtleChime } from '../store/sound';
-import { PrimeTimeWindow, ThemeId } from '../store/types';
+import { ThemeId } from '../store/types';
 
 interface SettingsViewProps {
   store: CadernoStore;
 }
+
+const PRIME_PRESETS = [
+  { label: 'Manhã', startHour: 8, endHour: 12 },
+  { label: 'Meio-dia', startHour: 11, endHour: 15 },
+  { label: 'Tarde', startHour: 14, endHour: 18 },
+  { label: 'Noite', startHour: 20, endHour: 23 },
+];
+
+const START_HOURS = Array.from({ length: 24 }, (_, i) => i);
+const END_HOURS = Array.from({ length: 24 }, (_, i) => i + 1);
 
 const THEME_OPTIONS: Array<{
   id: ThemeId;
@@ -170,32 +180,6 @@ export function SettingsView({ store }: SettingsViewProps) {
             </div>
           </div>
 
-          {/* Biological Prime Time */}
-          <div className="p-5 flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <div className="text-sm font-medium text-[var(--ink)]">Horário nobre</div>
-              <div className="text-xs text-[var(--ink-3)] mt-0.5 tabular-nums">
-                Prioriza tarefas Nobres em Hoje ({PRIME_TIME_CONFIG[store.uiPrefs.primeTimeWindow].range}).
-              </div>
-            </div>
-            <div className="inline-flex p-0.5 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border)]">
-              {(['manha', 'meio-dia', 'tarde', 'noite'] as PrimeTimeWindow[]).map((win) => (
-                <button
-                  key={win}
-                  type="button"
-                  onClick={() => store.setPrimeTimeWindow(win)}
-                  className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                    store.uiPrefs.primeTimeWindow === win
-                      ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs'
-                      : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
-                  }`}
-                >
-                  {PRIME_TIME_CONFIG[win].label}
-                </button>
-              ))}
-            </div>
-          </div>
-
           {/* Subtle Audio Chime */}
           <div className="p-5 flex flex-wrap items-center justify-between gap-4">
             <div>
@@ -235,6 +219,144 @@ export function SettingsView({ store }: SettingsViewProps) {
               </button>
             </div>
           </div>
+        </div>
+      </section>
+
+      {/* Section 2: Biological Prime Time (Horários nobres) */}
+      <section className="space-y-4 pt-4 border-t border-[var(--border)]">
+        {(() => {
+          const activeBlock = getActivePrimeTimeBlock(store.uiPrefs.primeTimeBlocks);
+          return (
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <div>
+                <h2 className="text-base font-semibold text-[var(--ink)]">Horários nobres</h2>
+                <p className="text-xs text-[var(--ink-3)] mt-0.5">
+                  Blocos de pico cognitivo para sugerir Tarefas Nobres em Hoje.
+                </p>
+              </div>
+              {activeBlock && (
+                <span className="text-xs font-mono-num text-[var(--accent)]">
+                  Ativo agora · {formatPrimeTimeRange(activeBlock)}
+                </span>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* Quick Period Presets */}
+        <div className="flex flex-wrap items-center gap-2">
+          {PRIME_PRESETS.map((preset) => {
+            const selected = store.uiPrefs.primeTimeBlocks.some(
+              (b) => b.startHour === preset.startHour && b.endHour === preset.endHour
+            );
+            return (
+              <button
+                key={preset.label}
+                type="button"
+                onClick={() => store.togglePrimeTimePreset(preset.startHour, preset.endHour)}
+                className={`px-3 py-1.5 rounded-lg border text-xs transition-colors whitespace-nowrap ${
+                  selected
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
+                    : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink-2)] hover:text-[var(--ink)] hover:border-[var(--border-strong)]'
+                }`}
+              >
+                {preset.label}{' '}
+                <span className="font-mono-num opacity-80">
+                  {formatPrimeTimeRange(preset)}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Editable Time Blocks */}
+        <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] divide-y divide-[var(--border)]">
+          {store.uiPrefs.primeTimeBlocks.length === 0 ? (
+            <div className="p-4 text-xs text-[var(--ink-3)]">
+              Sem blocos definidos. Escolha um período acima ou adicione um intervalo.
+            </div>
+          ) : (
+            store.uiPrefs.primeTimeBlocks.map((block, idx) => (
+              <div
+                key={block.id}
+                className="px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+              >
+                <div className="flex items-center gap-3">
+                  <span className="text-xs text-[var(--ink-3)] font-mono-num w-14">
+                    Bloco {idx + 1}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <select
+                      aria-label={`Início do bloco ${idx + 1}`}
+                      value={block.startHour}
+                      onChange={(e) =>
+                        store.updatePrimeTimeBlock(block.id, {
+                          startHour: Number(e.target.value),
+                        })
+                      }
+                      className="font-mono-num text-xs px-2.5 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
+                    >
+                      {START_HOURS.map((h) => (
+                        <option key={h} value={h}>
+                          {String(h).padStart(2, '0')}h00
+                        </option>
+                      ))}
+                    </select>
+                    <span className="text-xs text-[var(--ink-3)]">até</span>
+                    <select
+                      aria-label={`Fim do bloco ${idx + 1}`}
+                      value={block.endHour}
+                      onChange={(e) =>
+                        store.updatePrimeTimeBlock(block.id, {
+                          endHour: Number(e.target.value),
+                        })
+                      }
+                      className="font-mono-num text-xs px-2.5 py-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
+                    >
+                      {END_HOURS.filter((h) => h > block.startHour).map((h) => (
+                        <option key={h} value={h}>
+                          {h === 24 ? '00h00' : `${String(h).padStart(2, '0')}h00`}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <span className="font-mono-num text-xs text-[var(--ink-3)]">
+                    {block.endHour - block.startHour}h
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => store.removePrimeTimeBlock(block.id)}
+                    aria-label={`Remover bloco ${idx + 1}`}
+                    className="p-1 text-[var(--ink-3)] hover:text-[var(--err)] transition-colors"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+
+          {store.uiPrefs.primeTimeBlocks.length < 4 && (
+            <div className="px-4 py-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  const lastEnd =
+                    store.uiPrefs.primeTimeBlocks[store.uiPrefs.primeTimeBlocks.length - 1]
+                      ?.endHour ?? 8;
+                  const nextStart = lastEnd <= 20 ? Math.max(lastEnd, 14) : 9;
+                  store.addPrimeTimeBlock(nextStart, Math.min(24, nextStart + 3));
+                }}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--accent)] hover:underline"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Adicionar bloco
+              </button>
+            </div>
+          )}
         </div>
       </section>
 

@@ -23,6 +23,12 @@ export type ReviewStatus = 'Por rever' | 'Em consolidação' | 'Consolidado';
 
 export type PrimeTimeWindow = 'manha' | 'meio-dia' | 'tarde' | 'noite';
 
+export interface PrimeTimeBlock {
+  id: string;
+  startHour: number; // 0..23
+  endHour: number; // 1..24 (> startHour)
+}
+
 export type StudyMode = 'output' | 'input';
 
 export type CognitiveLoad = 'nobre' | 'leve';
@@ -105,6 +111,7 @@ export interface StudyTask {
   estimatedMinutes: number;
   completed: boolean;
   completedAt?: string;
+  nextStep?: string;
   inToday: boolean;
   cognitiveLoad?: CognitiveLoad;
 }
@@ -158,6 +165,7 @@ export interface UiPreferences {
   defaultFocusMinutes: number;
   soundEnabled: boolean;
   primeTimeWindow: PrimeTimeWindow;
+  primeTimeBlocks: PrimeTimeBlock[];
 }
 
 /**

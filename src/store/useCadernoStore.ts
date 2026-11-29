@@ -7,6 +7,7 @@ import {
   DreamGoal,
   ErrorCategory,
   FocusSession,
+  PrimeTimeBlock,
   PrimeTimeWindow,
   QuestionItem,
   ReviewStatus,
@@ -26,12 +27,18 @@ import {
   computeSrsSchedule,
   createId,
   deriveUnifiedReviewItems,
+  getActivePrimeTimeBlock,
   getTodayIso,
+  PRIME_TIME_CONFIG,
 } from './helpers';
 import { playSubtleChime } from './sound';
 
 const ACADEMIC_STORAGE_KEY = 'caderno.academic.v1';
 const UI_PREFS_STORAGE_KEY = 'caderno.ui.v1';
+
+const DEFAULT_PRIME_BLOCKS: PrimeTimeBlock[] = [
+  { id: 'pt_manha', startHour: 8, endHour: 12 },
+];
 
 const DEFAULT_UI_PREFS: UiPreferences = {
   theme: 'papel',
@@ -39,6 +46,7 @@ const DEFAULT_UI_PREFS: UiPreferences = {
   defaultFocusMinutes: 25,
   soundEnabled: true,
   primeTimeWindow: 'manha',
+  primeTimeBlocks: DEFAULT_PRIME_BLOCKS,
 };
 
 function loadAcademicState(): AcademicState {
@@ -82,6 +90,27 @@ function loadUiPrefs(): UiPreferences {
       parsed.primeTimeWindow === 'noite'
         ? parsed.primeTimeWindow
         : 'manha';
+
+    const validBlocks = Array.isArray(parsed.primeTimeBlocks)
+      ? parsed.primeTimeBlocks.filter(
+          (b): b is PrimeTimeBlock =>
+            Boolean(b) &&
+            typeof b.id === 'string' &&
+            typeof b.startHour === 'number' &&
+            typeof b.endHour === 'number' &&
+            b.startHour >= 0 &&
+            b.startHour <= 23 &&
+            b.endHour > b.startHour &&
+            b.endHour <= 24
+        )
+      : null;
+
+    const fallbackCfg = PRIME_TIME_CONFIG[primeTimeWindow];
+    const primeTimeBlocks =
+      validBlocks !== null
+        ? validBlocks
+        : [{ id: `pt_${primeTimeWindow}`, startHour: fallbackCfg.startHour, endHour: fallbackCfg.endHour }];
+
     return {
       theme,
       themeConfirmed: Boolean(parsed.themeConfirmed),
@@ -91,6 +120,7 @@ function loadUiPrefs(): UiPreferences {
           : 25,
       soundEnabled: typeof parsed.soundEnabled === 'boolean' ? parsed.soundEnabled : true,
       primeTimeWindow,
+      primeTimeBlocks,
     };
   } catch {
     return DEFAULT_UI_PREFS;
@@ -127,7 +157,12 @@ export function useCadernoStore() {
   const [timer, setTimer] = useState<FocusTimerState>(() => {
     const prefs = loadUiPrefs();
     const initial = loadAcademicState();
-    const firstTodayTask = initial.tasks.find((t) => t.inToday && !t.completed);
+    const inPrime = getActivePrimeTimeBlock(prefs.primeTimeBlocks) !== null;
+    const todayPending = initial.tasks.filter((t) => t.inToday && !t.completed);
+    const firstTodayTask =
+      (inPrime
+        ? todayPending.find((t) => (t.cognitiveLoad ?? 'nobre') === 'nobre')
+        : undefined) ?? todayPending[0];
     return {
       phase: 'focus',
       mode: 'countdown',
@@ -255,7 +290,72 @@ export function useCadernoStore() {
   }, []);
 
   const setPrimeTimeWindow = useCallback((primeTimeWindow: PrimeTimeWindow) => {
-    setUiPrefs((prev) => ({ ...prev, primeTimeWindow }));
+    const cfg = PRIME_TIME_CONFIG[primeTimeWindow];
+    setUiPrefs((prev) => ({
+      ...prev,
+      primeTimeWindow,
+      primeTimeBlocks: [{ id: `pt_${primeTimeWindow}`, startHour: cfg.startHour, endHour: cfg.endHour }],
+    }));
+  }, []);
+
+  const addPrimeTimeBlock = useCallback((startHour: number, endHour: number) => {
+    const start = Math.max(0, Math.min(23, Math.round(startHour)));
+    const end = Math.max(start + 1, Math.min(24, Math.round(endHour)));
+    setUiPrefs((prev) => {
+      if (prev.primeTimeBlocks.length >= 4) return prev;
+      const next = [...prev.primeTimeBlocks, { id: createId('pt'), startHour: start, endHour: end }].sort(
+        (a, b) => a.startHour - b.startHour
+      );
+      return { ...prev, primeTimeBlocks: next };
+    });
+  }, []);
+
+  const updatePrimeTimeBlock = useCallback(
+    (id: string, patch: { startHour?: number; endHour?: number }) => {
+      setUiPrefs((prev) => ({
+        ...prev,
+        primeTimeBlocks: prev.primeTimeBlocks
+          .map((b) => {
+            if (b.id !== id) return b;
+            let start = patch.startHour !== undefined ? Math.max(0, Math.min(23, patch.startHour)) : b.startHour;
+            let end = patch.endHour !== undefined ? Math.max(1, Math.min(24, patch.endHour)) : b.endHour;
+            if (end <= start) {
+              if (patch.startHour !== undefined) end = Math.min(24, start + 1);
+              else start = Math.max(0, end - 1);
+            }
+            return { ...b, startHour: start, endHour: end };
+          })
+          .sort((a, b) => a.startHour - b.startHour),
+      }));
+    },
+    []
+  );
+
+  const removePrimeTimeBlock = useCallback((id: string) => {
+    setUiPrefs((prev) => ({
+      ...prev,
+      primeTimeBlocks: prev.primeTimeBlocks.filter((b) => b.id !== id),
+    }));
+  }, []);
+
+  const togglePrimeTimePreset = useCallback((startHour: number, endHour: number) => {
+    setUiPrefs((prev) => {
+      const existing = prev.primeTimeBlocks.find(
+        (b) => b.startHour === startHour && b.endHour === endHour
+      );
+      if (existing) {
+        return {
+          ...prev,
+          primeTimeBlocks: prev.primeTimeBlocks.filter((b) => b.id !== existing.id),
+        };
+      }
+      if (prev.primeTimeBlocks.length >= 4) return prev;
+      const next = [
+        ...prev.primeTimeBlocks,
+        { id: createId('pt'), startHour, endHour },
+      ].sort((a, b) => a.startHour - b.startHour);
+      return { ...prev, primeTimeBlocks: next };
+    });
   }, []);
 
   // --- Navigation with Continuity Context ---
@@ -715,6 +815,23 @@ export function useCadernoStore() {
     }));
   }, []);
 
+  const completeTaskWithNextStep = useCallback((taskId: string, nextStep?: string) => {
+    const cleanNext = nextStep?.trim() || undefined;
+    setAcademic((prev) => ({
+      ...prev,
+      tasks: prev.tasks.map((t) =>
+        t.id === taskId
+          ? {
+              ...t,
+              completed: true,
+              completedAt: new Date().toISOString(),
+              nextStep: cleanNext,
+            }
+          : t
+      ),
+    }));
+  }, []);
+
   const toggleTaskInToday = useCallback((taskId: string) => {
     const today = getTodayIso();
     setAcademic((prev) => ({
@@ -751,6 +868,78 @@ export function useCadernoStore() {
       tasks: prev.tasks.filter((t) => t.id !== taskId),
     }));
   }, []);
+
+  const applyInterleavedPlanToToday = useCallback(
+    (
+      blocks: Array<{
+        disciplineId: string;
+        taskId?: string;
+        title: string;
+        estimatedMinutes: number;
+        cognitiveLoad: CognitiveLoad;
+      }>
+    ) => {
+      if (blocks.length === 0) return;
+      const today = getTodayIso();
+
+      setAcademic((prev) => {
+        const taskById = new Map(prev.tasks.map((t) => [t.id, t]));
+        const orderedIds = new Set<string>();
+        const orderedTasks: StudyTask[] = [];
+
+        for (const block of blocks) {
+          if (block.taskId && taskById.has(block.taskId) && !orderedIds.has(block.taskId)) {
+            const existing = taskById.get(block.taskId)!;
+            orderedIds.add(existing.id);
+            orderedTasks.push({
+              ...existing,
+              inToday: true,
+              dueDate: existing.dueDate < today ? existing.dueDate : today,
+            });
+            continue;
+          }
+
+          // Avoid duplicate pending task with identical title & discipline
+          const matchingExisting = prev.tasks.find(
+            (t) =>
+              !t.completed &&
+              !orderedIds.has(t.id) &&
+              t.disciplineId === block.disciplineId &&
+              t.title.trim().toLowerCase() === block.title.trim().toLowerCase()
+          );
+          if (matchingExisting) {
+            orderedIds.add(matchingExisting.id);
+            orderedTasks.push({
+              ...matchingExisting,
+              inToday: true,
+              dueDate: matchingExisting.dueDate < today ? matchingExisting.dueDate : today,
+            });
+            continue;
+          }
+
+          const created: StudyTask = {
+            id: createId('task'),
+            title: block.title.trim(),
+            disciplineId: block.disciplineId,
+            dueDate: today,
+            estimatedMinutes: Math.max(5, Math.round(block.estimatedMinutes)),
+            completed: false,
+            inToday: true,
+            cognitiveLoad: block.cognitiveLoad,
+          };
+          orderedIds.add(created.id);
+          orderedTasks.push(created);
+        }
+
+        const remaining = prev.tasks.filter((t) => !orderedIds.has(t.id));
+        return {
+          ...prev,
+          tasks: [...orderedTasks, ...remaining],
+        };
+      });
+    },
+    []
+  );
 
   // --- Focus Sessions (Hoje -> Desempenho) ---
   const logFocusSession = useCallback(
@@ -797,6 +986,9 @@ export function useCadernoStore() {
       ...prev,
       sessions: prev.sessions.map((s) =>
         s.disciplineId === disciplineId && s.nextStep ? { ...s, nextStep: undefined } : s
+      ),
+      tasks: prev.tasks.map((t) =>
+        t.disciplineId === disciplineId && t.nextStep ? { ...t, nextStep: undefined } : t
       ),
     }));
   }, []);
@@ -946,13 +1138,13 @@ export function useCadernoStore() {
     }));
   }, []);
 
-  const focusDisciplineNow = useCallback((disciplineId: string) => {
+  const focusDisciplineNow = useCallback((disciplineId: string, taskId?: string) => {
     setTimer((prev) => {
       if (prev.hasStarted) return prev;
       return {
         ...prev,
         selectedDisciplineId: disciplineId,
-        selectedTaskId: '',
+        selectedTaskId: taskId ?? '',
         showBreakOffer: false,
       };
     });
@@ -1063,6 +1255,7 @@ export function useCadernoStore() {
       nextStep?: string;
       interrupted?: boolean;
       interruptionReason?: string;
+      completeSelectedTask?: boolean;
     }) => {
       if (timer.phase === 'break') {
         endBreakTimer();
@@ -1098,6 +1291,10 @@ export function useCadernoStore() {
         }
       }
 
+      if (options?.completeSelectedTask && timer.selectedTaskId) {
+        completeTaskWithNextStep(timer.selectedTaskId, options.nextStep);
+      }
+
       setTimer((prev) => ({
         ...prev,
         phase: 'focus',
@@ -1111,7 +1308,14 @@ export function useCadernoStore() {
       }));
       return exactSeconds;
     },
-    [timer, academic.disciplines, logFocusSession, endBreakTimer, uiPrefs.soundEnabled]
+    [
+      timer,
+      academic.disciplines,
+      logFocusSession,
+      completeTaskWithNextStep,
+      endBreakTimer,
+      uiPrefs.soundEnabled,
+    ]
   );
 
   // --- Dream Goal (Sonho) ---
@@ -1248,6 +1452,10 @@ export function useCadernoStore() {
     setDefaultFocusMinutes,
     setSoundEnabled,
     setPrimeTimeWindow,
+    addPrimeTimeBlock,
+    updatePrimeTimeBlock,
+    removePrimeTimeBlock,
+    togglePrimeTimePreset,
     setActiveSemester,
     addSemester,
     addDiscipline,
@@ -1267,9 +1475,11 @@ export function useCadernoStore() {
     addStandaloneError,
     addTask,
     toggleTaskComplete,
+    completeTaskWithNextStep,
     toggleTaskInToday,
     toggleTaskCognitiveLoad,
     deleteTask,
+    applyInterleavedPlanToToday,
     logFocusSession,
     clearDisciplineNextStep,
     timer,

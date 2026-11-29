@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Check, Plus, X } from 'lucide-react';
 import { CadernoStore } from '../store/useCadernoStore';
 import {
@@ -22,6 +22,15 @@ export function DreamView({ store, editing, onSetEditing }: DreamViewProps) {
   const [horizonDate, setHorizonDate] = useState(dream.horizonDate);
   const [motivation, setMotivation] = useState(dream.motivation);
   const [newMilestone, setNewMilestone] = useState('');
+
+  useEffect(() => {
+    if (!editing) return;
+    setTitle(dream.title);
+    setInstitution(dream.institution);
+    setTargetAverage(dream.targetAverage);
+    setHorizonDate(dream.horizonDate);
+    setMotivation(dream.motivation);
+  }, [editing, dream]);
 
   const currentAverage = useMemo(
     () => computeOverallAverage(store.academic.disciplines, store.academic.assessments),
@@ -151,16 +160,38 @@ export function DreamView({ store, editing, onSetEditing }: DreamViewProps) {
       ) : (
         <section className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-6 sm:p-8 space-y-6">
           <div className="space-y-2">
-            {dream.institution && (
-              <div className="text-xs text-[var(--ink-3)]">{dream.institution}</div>
-            )}
-            <h2 className="text-2xl font-semibold text-[var(--ink)] tracking-tight">
-              {dream.title}
-            </h2>
-            {dream.motivation && (
-              <p className="text-sm leading-relaxed text-[var(--ink-2)] max-w-2xl">
-                {dream.motivation}
-              </p>
+            {dream.title.trim() ? (
+              <>
+                {dream.institution && (
+                  <div className="text-xs text-[var(--ink-3)]">{dream.institution}</div>
+                )}
+                <h2 className="text-2xl font-semibold text-[var(--ink)] tracking-tight">
+                  {dream.title}
+                </h2>
+                {dream.motivation && (
+                  <p className="text-sm leading-relaxed text-[var(--ink-2)] max-w-2xl">
+                    {dream.motivation}
+                  </p>
+                )}
+              </>
+            ) : (
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <h2 className="text-lg font-semibold text-[var(--ink)]">
+                    Defina o seu objetivo académico
+                  </h2>
+                  <p className="text-sm text-[var(--ink-2)]">
+                    Dê um nome, uma média-alvo e uma data-horizonte para acompanhar o progresso real do semestre.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onSetEditing(true)}
+                  className="px-4 py-2 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-xs font-medium hover:bg-[var(--accent-hover)] whitespace-nowrap self-start sm:self-auto shrink-0"
+                >
+                  Definir objetivo
+                </button>
+              </div>
             )}
           </div>
 

@@ -24,16 +24,22 @@ export function NewTaskModal({ open, onClose, store, preset }: NewTaskModalProps
   const todayIso = getTodayIso();
   const [title, setTitle] = useState('');
   const [disciplineId, setDisciplineId] = useState(store.academic.disciplines[0]?.id ?? '');
+  const [quickDiscName, setQuickDiscName] = useState('');
+  const [quickDiscCode, setQuickDiscCode] = useState('');
   const [assessmentId, setAssessmentId] = useState('');
   const [dueDate, setDueDate] = useState(todayIso);
   const [estimatedMinutes, setEstimatedMinutes] = useState(40);
   const [inToday, setInToday] = useState(true);
   const [cognitiveLoad, setCognitiveLoad] = useState<CognitiveLoad>('nobre');
 
+  const hasDisciplines = store.academic.disciplines.length > 0;
+
   useEffect(() => {
     if (!open) return;
     setTitle(preset?.title ?? '');
     setDisciplineId(preset?.disciplineId || store.academic.disciplines[0]?.id || '');
+    setQuickDiscName('');
+    setQuickDiscCode('');
     setAssessmentId(preset?.assessmentId ?? '');
     const targetDate = preset?.dueDate ?? todayIso;
     setDueDate(targetDate);
@@ -48,8 +54,30 @@ export function NewTaskModal({ open, onClose, store, preset }: NewTaskModalProps
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const targetDisc = disciplineId || store.academic.disciplines[0]?.id;
-    if (!title.trim() || !targetDisc) return;
+    if (!title.trim()) return;
+
+    let targetDisc = disciplineId || store.academic.disciplines[0]?.id || '';
+    if (!targetDisc) {
+      const cleanName = quickDiscName.trim();
+      if (!cleanName) return;
+      const derivedCode =
+        quickDiscCode.trim().toUpperCase() ||
+        cleanName
+          .split(/\s+/)
+          .map((w) => w[0] ?? '')
+          .join('')
+          .slice(0, 4)
+          .toUpperCase() ||
+        cleanName.slice(0, 3).toUpperCase();
+      targetDisc = store.addDiscipline({
+        semesterId: store.activeSemester?.id ?? store.academic.semesters[0]?.id ?? 'sem_default',
+        name: cleanName,
+        code: derivedCode,
+        ects: 6,
+        topics: [],
+      });
+    }
+
     store.addTask({
       title,
       disciplineId: targetDisc,
@@ -85,45 +113,93 @@ export function NewTaskModal({ open, onClose, store, preset }: NewTaskModalProps
           />
         </label>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <label className="block">
-            <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">
-              Disciplina
-            </span>
-            <select
-              value={disciplineId}
-              onChange={(e) => {
-                setDisciplineId(e.target.value);
-                setAssessmentId('');
-              }}
-              className="w-full text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
-            >
-              {store.academic.disciplines.map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.name}
-                </option>
-              ))}
-            </select>
-          </label>
+        {hasDisciplines ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="block">
+              <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">
+                Disciplina
+              </span>
+              <select
+                value={disciplineId}
+                onChange={(e) => {
+                  setDisciplineId(e.target.value);
+                  setAssessmentId('');
+                }}
+                className="w-full text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
+              >
+                {store.academic.disciplines.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name}
+                  </option>
+                ))}
+              </select>
+            </label>
 
-          <label className="block">
-            <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">
-              Avaliação associada (opcional)
-            </span>
-            <select
-              value={assessmentId}
-              onChange={(e) => setAssessmentId(e.target.value)}
-              className="w-full text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
-            >
-              <option value="">Nenhuma</option>
-              {disciplineAssessments.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.title}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
+            <label className="block">
+              <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">
+                Avaliação associada (opcional)
+              </span>
+              <select
+                value={assessmentId}
+                onChange={(e) => setAssessmentId(e.target.value)}
+                className="w-full text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
+              >
+                <option value="">Nenhuma</option>
+                {disciplineAssessments.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.title}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        ) : (
+          <div className="space-y-2.5 p-3.5 rounded-lg border border-[var(--border)] bg-[var(--bg)]/60">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-[var(--ink-2)]">
+                Criar primeira disciplina
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  store.setActiveSection('material');
+                }}
+                className="text-xs text-[var(--accent)] hover:underline whitespace-nowrap"
+              >
+                Gerir em Material
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <label className="sm:col-span-2 block">
+                <span className="block text-[11px] text-[var(--ink-3)] mb-1">
+                  Nome da disciplina
+                </span>
+                <input
+                  type="text"
+                  required
+                  value={quickDiscName}
+                  onChange={(e) => setQuickDiscName(e.target.value)}
+                  placeholder="Ex: Cálculo II"
+                  className="w-full text-sm px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)]"
+                />
+              </label>
+              <label className="block">
+                <span className="block text-[11px] text-[var(--ink-3)] mb-1">
+                  Sigla (opcional)
+                </span>
+                <input
+                  type="text"
+                  maxLength={8}
+                  value={quickDiscCode}
+                  onChange={(e) => setQuickDiscCode(e.target.value)}
+                  placeholder="Ex: C2"
+                  className="w-full font-mono-num uppercase text-sm px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)]"
+                />
+              </label>
+            </div>
+          </div>
+        )}
 
         <div className="grid grid-cols-2 gap-3">
           <label className="block">
@@ -193,7 +269,8 @@ export function NewTaskModal({ open, onClose, store, preset }: NewTaskModalProps
           </button>
           <button
             type="submit"
-            className="px-4 py-2 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-sm font-medium hover:bg-[var(--accent-hover)]"
+            disabled={!title.trim() || (!hasDisciplines && !quickDiscName.trim())}
+            className="px-4 py-2 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-sm font-medium hover:bg-[var(--accent-hover)] disabled:opacity-45"
           >
             Guardar tarefa
           </button>

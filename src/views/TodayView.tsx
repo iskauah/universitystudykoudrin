@@ -7,10 +7,12 @@ import {
   Play,
   Plus,
   RotateCcw,
+  SlidersHorizontal,
   Trash2,
   X,
 } from 'lucide-react';
 import { CadernoStore } from '../store/useCadernoStore';
+import { AmbientMixerStore } from '../store/useAmbientMixer';
 import {
   diffDaysFromToday,
   formatDurationPt,
@@ -25,10 +27,14 @@ import {
   toIsoDate,
 } from '../store/helpers';
 import { CognitiveLoad, StudyMode } from '../store/types';
+import { TaskModalPreset } from '../components/NewTaskModal';
+import { AmbientMixerPanel } from '../components/AmbientMixerPanel';
+import { FocusCyclePlanner } from '../components/FocusCyclePlanner';
 
 interface TodayViewProps {
   store: CadernoStore;
-  onOpenNewTaskModal: () => void;
+  ambient: AmbientMixerStore;
+  onOpenNewTaskModal: (preset?: TaskModalPreset) => void;
 }
 
 function formatClock(totalSeconds: number): string {
@@ -55,7 +61,7 @@ const INTERRUPTION_REASONS = [
   'Outro',
 ];
 
-export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
+export function TodayView({ store, ambient, onOpenNewTaskModal }: TodayViewProps) {
   const todayIso = getTodayIso();
   const [quickTitle, setQuickTitle] = useState('');
   const [quickCognitiveLoad, setQuickCognitiveLoad] = useState<CognitiveLoad>('nobre');
@@ -63,6 +69,7 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
   const [sessionNextStep, setSessionNextStep] = useState('');
   const [manualNextStep, setManualNextStep] = useState('');
   const [showManualLog, setShowManualLog] = useState(false);
+  const [showCyclePlanner, setShowCyclePlanner] = useState(true);
   const [showFinishDrawer, setShowFinishDrawer] = useState(false);
   const [markTaskDoneOnFinish, setMarkTaskDoneOnFinish] = useState(false);
   const [showInterruptDrawer, setShowInterruptDrawer] = useState(false);
@@ -78,6 +85,15 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
   const [feedback, setFeedback] = useState<string | null>(null);
   const pickerRef = useRef<HTMLDivElement | null>(null);
   const quickInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (
+      !manualDisciplineId ||
+      !store.academic.disciplines.some((d) => d.id === manualDisciplineId)
+    ) {
+      setManualDisciplineId(store.academic.disciplines[0]?.id ?? '');
+    }
+  }, [manualDisciplineId, store.academic.disciplines]);
 
   // Keyboard shortcuts in Hoje: Space toggles timer, N focuses quick-add task
   useEffect(() => {
@@ -198,7 +214,14 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
     const defaultDisc =
       store.timer.selectedDisciplineId || store.academic.disciplines[0]?.id || '';
     if (!defaultDisc) {
-      onOpenNewTaskModal();
+      const draftTitle = quickTitle.trim();
+      setQuickTitle('');
+      onOpenNewTaskModal({
+        title: draftTitle,
+        dueDate: todayIso,
+        inToday: true,
+        cognitiveLoad: quickCognitiveLoad,
+      });
       return;
     }
     store.addTask({
@@ -383,7 +406,7 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
         const disc = disciplineMap.get(s.disciplineId);
         latestByDisc.set(s.disciplineId, {
           disciplineId: s.disciplineId,
-          disciplineCode: disc?.code ?? '—',
+          disciplineCode: disc?.code ?? 'Livre',
           nextStep: text,
           sourceLabel: 'Foco',
           timestamp: s.startedAt,
@@ -401,7 +424,7 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
         const disc = disciplineMap.get(t.disciplineId);
         latestByDisc.set(t.disciplineId, {
           disciplineId: t.disciplineId,
-          disciplineCode: disc?.code ?? '—',
+          disciplineCode: disc?.code ?? 'Livre',
           nextStep: text,
           sourceLabel: t.title,
           timestamp: ts,
@@ -447,6 +470,9 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
           {feedback}
         </div>
       )}
+
+      {/* Ambie-style Multi-Layer Ambient Sound Mixer Bar & Soundscape Catalog */}
+      <AmbientMixerPanel ambient={ambient} />
 
       {/* Primary Focal Anchor: Calm Studio Focus Session */}
       <section
@@ -531,6 +557,11 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
               <div className="space-y-1">
                 <div className="text-base sm:text-lg font-semibold text-[var(--ink)] leading-snug">
                   Pausa deliberada
+                  {store.timer.repeats > 0 && (
+                    <span className="font-mono-num text-sm font-normal text-[var(--ink-3)] ml-2">
+                      · Ciclo {store.timer.currentCycle}/{store.timer.repeats + 1}
+                    </span>
+                  )}
                 </div>
                 <div className="text-xs text-[var(--ink-3)]">
                   Descanso difuso · sem registo no foco
@@ -556,12 +587,24 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
                           ? activeTask.title
                           : activeDiscipline
                           ? activeDiscipline.name
-                          : 'Selecionar foco'}
+                          : 'Estudo livre'}
                       </div>
                       <div className="text-xs text-[var(--ink-3)] flex flex-wrap items-center gap-x-2">
-                        {activeDiscipline && <span>{activeDiscipline.code}</span>}
-                        <span aria-hidden="true">·</span>
+                        {activeDiscipline && (
+                          <>
+                            <span>{activeDiscipline.code}</span>
+                            <span aria-hidden="true">·</span>
+                          </>
+                        )}
                         <span>{store.timer.studyMode === 'output' ? 'Output' : 'Input'}</span>
+                        {store.timer.mode === 'countdown' && store.timer.repeats > 0 && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono-num text-[var(--ink-2)]">
+                              Ciclo {store.timer.currentCycle}/{store.timer.repeats + 1}
+                            </span>
+                          </>
+                        )}
                         {activeTask && (
                           <>
                             <span aria-hidden="true">·</span>
@@ -620,31 +663,47 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
                       <div className="px-2.5 py-1.5 text-[11px] font-medium text-[var(--ink-3)]">
                         Estudo livre por disciplina
                       </div>
-                      {store.academic.disciplines.map((d) => {
-                        const selected =
-                          !store.timer.selectedTaskId &&
-                          store.timer.selectedDisciplineId === d.id;
-                        return (
+                      {store.academic.disciplines.length === 0 ? (
+                        <div className="px-2.5 py-2 flex items-center justify-between gap-3 text-xs text-[var(--ink-2)]">
+                          <span>Ainda sem disciplinas criadas.</span>
                           <button
-                            key={d.id}
                             type="button"
                             onClick={() => {
-                              store.selectTimerDiscipline(d.id);
                               setPickerOpen(false);
+                              store.setActiveSection('material');
                             }}
-                            className={`w-full text-left px-2.5 py-2 rounded-lg text-sm flex items-center justify-between gap-3 transition-colors ${
-                              selected
-                                ? 'bg-[var(--surface-subtle)] text-[var(--ink)] font-medium'
-                                : 'text-[var(--ink)] hover:bg-[var(--surface-subtle)]/60'
-                            }`}
+                            className="font-medium text-[var(--accent)] hover:underline whitespace-nowrap shrink-0"
                           >
-                            <span className="truncate">{d.name}</span>
-                            <span className="font-mono-num text-xs text-[var(--ink-3)] shrink-0">
-                              {d.code}
-                            </span>
+                            Criar em Material
                           </button>
-                        );
-                      })}
+                        </div>
+                      ) : (
+                        store.academic.disciplines.map((d) => {
+                          const selected =
+                            !store.timer.selectedTaskId &&
+                            store.timer.selectedDisciplineId === d.id;
+                          return (
+                            <button
+                              key={d.id}
+                              type="button"
+                              onClick={() => {
+                                store.selectTimerDiscipline(d.id);
+                                setPickerOpen(false);
+                              }}
+                              className={`w-full text-left px-2.5 py-2 rounded-lg text-sm flex items-center justify-between gap-3 transition-colors ${
+                                selected
+                                  ? 'bg-[var(--surface-subtle)] text-[var(--ink)] font-medium'
+                                  : 'text-[var(--ink)] hover:bg-[var(--surface-subtle)]/60'
+                              }`}
+                            >
+                              <span className="truncate">{d.name}</span>
+                              <span className="font-mono-num text-xs text-[var(--ink-3)] shrink-0">
+                                {d.code}
+                              </span>
+                            </button>
+                          );
+                        })
+                      )}
                     </div>
                   </div>
                 </div>
@@ -820,8 +879,37 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
                   </div>
                   <button
                     type="button"
-                    onClick={() => setShowManualLog((v) => !v)}
-                    className="text-xs text-[var(--ink-3)] hover:text-[var(--ink)] transition-colors whitespace-nowrap"
+                    onClick={() => {
+                      setShowCyclePlanner((v) => {
+                        const next = !v;
+                        if (next) setShowManualLog(false);
+                        return next;
+                      });
+                    }}
+                    aria-expanded={showCyclePlanner}
+                    className={`inline-flex items-center gap-1 text-xs transition-colors whitespace-nowrap ${
+                      showCyclePlanner
+                        ? 'text-[var(--accent)] font-medium'
+                        : 'text-[var(--ink-3)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    Ciclos
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowManualLog((v) => {
+                        const next = !v;
+                        if (next) setShowCyclePlanner(false);
+                        return next;
+                      });
+                    }}
+                    className={`text-xs transition-colors whitespace-nowrap ${
+                      showManualLog
+                        ? 'text-[var(--ink)] font-medium'
+                        : 'text-[var(--ink-3)] hover:text-[var(--ink)]'
+                    }`}
                   >
                     Manual
                   </button>
@@ -844,7 +932,11 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
 
         {/* Inline deliberate break offer after finishing a focus session */}
         {store.timer.showBreakOffer && !store.timer.hasStarted && !isBreakPhase && (
-          <div className="px-6 sm:px-8 py-3.5 border-t border-[var(--border)] bg-[var(--bg)]/50 rounded-b-2xl flex flex-wrap items-center justify-between gap-3">
+          <div
+            className={`px-6 sm:px-8 py-3.5 border-t border-[var(--border)] bg-[var(--bg)]/50 flex flex-wrap items-center justify-between gap-3 ${
+              showCyclePlanner && !showManualLog ? '' : 'rounded-b-2xl'
+            }`}
+          >
             <span className="text-xs text-[var(--ink-2)]">
               Pausa deliberada
             </span>
@@ -877,7 +969,11 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
           activePrimeBlock &&
           suggestedNobleTask &&
           store.timer.selectedTaskId !== suggestedNobleTask.id && (
-            <div className="px-6 sm:px-8 py-3 border-t border-[var(--border)] bg-[var(--bg)]/45 rounded-b-2xl flex items-center justify-between gap-3 text-xs">
+            <div
+              className={`px-6 sm:px-8 py-3 border-t border-[var(--border)] bg-[var(--bg)]/45 flex items-center justify-between gap-3 text-xs ${
+                showCyclePlanner && !showManualLog ? '' : 'rounded-b-2xl'
+              }`}
+            >
               <p className="min-w-0 truncate text-[var(--ink-2)]">
                 <span className="font-mono-num text-[var(--accent)]">
                   Horário nobre ({formatPrimeTimeRange(activePrimeBlock)})
@@ -896,6 +992,11 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
               </button>
             </div>
           )}
+
+        {/* Ambie-style Focus Cycle Planner: Sliders, Live Forecast & Circular Mini-Ring Presets */}
+        {showCyclePlanner && !store.timer.hasStarted && !isBreakPhase && !showManualLog && (
+          <FocusCyclePlanner store={store} />
+        )}
 
         {/* Progressive disclosure: Conclude Focus Session with Zeigarnik Next Step */}
         {showFinishDrawer && store.timer.hasStarted && !isBreakPhase && (
@@ -1075,53 +1176,71 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
-              <label className="sm:col-span-4 block">
-                <span className="block text-xs text-[var(--ink-3)] mb-1">Disciplina</span>
-                <select
-                  value={manualDisciplineId}
-                  onChange={(e) => setManualDisciplineId(e.target.value)}
-                  className="w-full text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)]"
-                >
-                  {store.academic.disciplines.map((d) => (
-                    <option key={d.id} value={d.id}>
-                      {d.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="sm:col-span-2 block">
-                <span className="block text-xs text-[var(--ink-3)] mb-1">Minutos</span>
-                <input
-                  type="number"
-                  min={5}
-                  max={360}
-                  value={manualMinutes}
-                  onChange={(e) => setManualMinutes(Number(e.target.value))}
-                  className="w-full font-mono-num text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)]"
-                />
-              </label>
-              <label className="sm:col-span-4 block">
-                <span className="block text-xs text-[var(--ink-3)] mb-1">
-                  Próximo passo imediato
+            {store.academic.disciplines.length === 0 ? (
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-sm text-[var(--ink-2)]">
+                <span>
+                  Crie primeiro uma disciplina em Material para associar o registo manual.
                 </span>
-                <input
-                  type="text"
-                  value={manualNextStep}
-                  onChange={(e) => setManualNextStep(e.target.value)}
-                  placeholder="Opcional"
-                  className="w-full text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)]"
-                />
-              </label>
-              <div className="sm:col-span-2">
                 <button
-                  type="submit"
-                  className="w-full px-3 py-2 rounded-lg bg-[var(--ink)] text-[var(--surface)] text-sm font-medium hover:opacity-90 transition-opacity whitespace-nowrap"
+                  type="button"
+                  onClick={() => {
+                    setShowManualLog(false);
+                    store.setActiveSection('material');
+                  }}
+                  className="text-xs font-medium text-[var(--accent)] hover:underline whitespace-nowrap self-start sm:self-auto shrink-0"
                 >
-                  Guardar
+                  Ir para Material
                 </button>
               </div>
-            </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                <label className="sm:col-span-4 block">
+                  <span className="block text-xs text-[var(--ink-3)] mb-1">Disciplina</span>
+                  <select
+                    value={manualDisciplineId}
+                    onChange={(e) => setManualDisciplineId(e.target.value)}
+                    className="w-full text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)]"
+                  >
+                    {store.academic.disciplines.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="sm:col-span-2 block">
+                  <span className="block text-xs text-[var(--ink-3)] mb-1">Minutos</span>
+                  <input
+                    type="number"
+                    min={5}
+                    max={360}
+                    value={manualMinutes}
+                    onChange={(e) => setManualMinutes(Number(e.target.value))}
+                    className="w-full font-mono-num text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)]"
+                  />
+                </label>
+                <label className="sm:col-span-4 block">
+                  <span className="block text-xs text-[var(--ink-3)] mb-1">
+                    Próximo passo imediato
+                  </span>
+                  <input
+                    type="text"
+                    value={manualNextStep}
+                    onChange={(e) => setManualNextStep(e.target.value)}
+                    placeholder="Opcional"
+                    className="w-full text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)]"
+                  />
+                </label>
+                <div className="sm:col-span-2">
+                  <button
+                    type="submit"
+                    className="w-full px-3 py-2 rounded-lg bg-[var(--ink)] text-[var(--surface)] text-sm font-medium hover:opacity-90 transition-opacity whitespace-nowrap"
+                  >
+                    Guardar
+                  </button>
+                </div>
+              </div>
+            )}
           </form>
         )}
       </section>
@@ -1289,17 +1408,30 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
         </form>
 
         {todayTasks.length === 0 ? (
-          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-8 text-center space-y-2">
+          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-8 text-center space-y-2.5">
             <p className="text-sm text-[var(--ink-2)]">
-              Sem tarefas definidas para hoje.
+              {store.academic.disciplines.length === 0
+                ? 'Sem disciplinas nem tarefas definidas para hoje.'
+                : 'Sem tarefas definidas para hoje.'}
             </p>
-            <button
-              type="button"
-              onClick={onOpenNewTaskModal}
-              className="text-sm font-medium text-[var(--accent)] hover:underline"
-            >
-              Criar primeira tarefa
-            </button>
+            <div className="flex flex-wrap items-center justify-center gap-4">
+              <button
+                type="button"
+                onClick={() => onOpenNewTaskModal()}
+                className="text-sm font-medium text-[var(--accent)] hover:underline"
+              >
+                Criar primeira tarefa
+              </button>
+              {store.academic.disciplines.length === 0 && (
+                <button
+                  type="button"
+                  onClick={() => store.setActiveSection('material')}
+                  className="text-sm font-medium text-[var(--ink-2)] hover:text-[var(--ink)] hover:underline"
+                >
+                  Abrir Material
+                </button>
+              )}
+            </div>
           </div>
         ) : (
           <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] divide-y divide-[var(--border)]">
@@ -1344,8 +1476,12 @@ export function TodayView({ store, onOpenNewTaskModal }: TodayViewProps) {
                           {task.title}
                         </p>
                         <div className="text-xs text-[var(--ink-3)] flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                          {disc && <span>{disc.name}</span>}
-                          <span aria-hidden="true">·</span>
+                          {disc && (
+                            <>
+                              <span>{disc.name}</span>
+                              <span aria-hidden="true">·</span>
+                            </>
+                          )}
                           <span className="font-mono-num">{task.estimatedMinutes} min</span>
                           <span aria-hidden="true">·</span>
                           <button

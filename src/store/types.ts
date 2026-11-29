@@ -173,6 +173,13 @@ export interface StylusPreferences {
   offsetY: number; // -12..12 CSS px parallax calibration
 }
 
+export interface FocusCyclePreset {
+  id: string;
+  focusMinutes: number;
+  breakMinutes: number;
+  repeats: number;
+}
+
 /**
  * Strictly local visual/ephemeral preferences.
  * Never mixed into academic data or sync payloads.
@@ -185,6 +192,7 @@ export interface UiPreferences {
   primeTimeWindow: PrimeTimeWindow;
   primeTimeBlocks: PrimeTimeBlock[];
   stylus: StylusPreferences;
+  cyclePresets: FocusCyclePreset[];
 }
 
 /**

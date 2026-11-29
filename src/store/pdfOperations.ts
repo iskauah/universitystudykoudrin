@@ -1,11 +1,14 @@
 import { degrees, PDFDocument, PDFFont, PDFPage, rgb, StandardFonts } from 'pdf-lib';
 import {
   cloneAnnotationsMap,
+  countPageAnnotations,
   emptyPageAnnotations,
   PdfAnnotationsMap,
   PdfPageAnnotations,
   PdfPageTemplate,
+  PdfSideSheetsMap,
 } from './pdfTypes';
+import { StylusStrokeMode } from './types';
 
 function hexToRgb(hex: string): { r: number; g: number; b: number } {
   const clean = hex.replace('#', '').trim();
@@ -376,171 +379,212 @@ export async function mergePdfDocuments(
   };
 }
 
+function bakeAnnotationsOntoPage(
+  page: PDFPage,
+  ann: PdfPageAnnotations,
+  font: PDFFont,
+  strokeMode: StylusStrokeMode
+) {
+  const { width, height } = page.getSize();
+  const rotation = ((page.getRotation().angle % 360) + 360) % 360;
+
+  // Map normalized screen coordinates (top-left origin 0..1) into PDF user space (bottom-left origin)
+  const mapPoint = (nx: number, ny: number): { x: number; y: number } => {
+    switch (rotation) {
+      case 90:
+        return { x: ny * width, y: nx * height };
+      case 180:
+        return { x: (1 - nx) * width, y: ny * height };
+      case 270:
+        return { x: (1 - ny) * width, y: (1 - nx) * height };
+      default:
+        return { x: nx * width, y: (1 - ny) * height };
+    }
+  };
+
+  const visualWidth = rotation === 90 || rotation === 270 ? height : width;
+  const scaleFactor = visualWidth / 800;
+
+  // 1. Highlighter strokes first, then Pen strokes on top (matching live canvas layering)
+  const orderedStrokes = [
+    ...ann.strokes.filter((s) => s.tool === 'highlighter'),
+    ...ann.strokes.filter((s) => s.tool === 'pen'),
+  ];
+
+  for (const stroke of orderedStrokes) {
+    if (stroke.points.length === 0) continue;
+    const c = hexToRgb(stroke.color);
+    const color = rgb(c.r, c.g, c.b);
+    const opacity = stroke.tool === 'highlighter' ? 0.32 : 0.96;
+
+    if (stroke.points.length === 1) {
+      const p = mapPoint(stroke.points[0].x, stroke.points[0].y);
+      page.drawCircle({
+        x: p.x,
+        y: p.y,
+        size: Math.max(0.8, stroke.width * scaleFactor * 0.5),
+        color,
+        opacity,
+      });
+      continue;
+    }
+
+    for (let i = 1; i < stroke.points.length; i++) {
+      const a = stroke.points[i - 1];
+      const b = stroke.points[i];
+      const p1 = mapPoint(a.x, a.y);
+      const p2 = mapPoint(b.x, b.y);
+      const avgPressure = (a.pressure + b.pressure) / 2;
+      const pressureMult =
+        stroke.tool === 'highlighter' || strokeMode === 'uniform'
+          ? 1
+          : 0.55 + Math.min(1, Math.max(0.1, avgPressure)) * 0.9;
+      page.drawLine({
+        start: p1,
+        end: p2,
+        thickness: Math.max(0.8, stroke.width * scaleFactor * pressureMult),
+        color,
+        opacity,
+      });
+    }
+  }
+
+  // 2. Geometric Shapes
+  for (const sh of ann.shapes) {
+    const c = hexToRgb(sh.color);
+    const color = rgb(c.r, c.g, c.b);
+    const p1 = mapPoint(sh.x1, sh.y1);
+    const p2 = mapPoint(sh.x2, sh.y2);
+    const thickness = Math.max(1, sh.strokeWidth * scaleFactor);
+
+    if (sh.kind === 'rect') {
+      page.drawRectangle({
+        x: Math.min(p1.x, p2.x),
+        y: Math.min(p1.y, p2.y),
+        width: Math.abs(p2.x - p1.x),
+        height: Math.abs(p2.y - p1.y),
+        borderColor: color,
+        borderWidth: thickness,
+      });
+    } else if (sh.kind === 'ellipse') {
+      page.drawEllipse({
+        x: (p1.x + p2.x) / 2,
+        y: (p1.y + p2.y) / 2,
+        xScale: Math.abs(p2.x - p1.x) / 2,
+        yScale: Math.abs(p2.y - p1.y) / 2,
+        borderColor: color,
+        borderWidth: thickness,
+      });
+    } else {
+      page.drawLine({ start: p1, end: p2, thickness, color });
+      if (sh.kind === 'arrow') {
+        const angle = Math.atan2(p2.y - p1.y, p2.x - p1.x);
+        const headLen = Math.max(7, thickness * 4.5);
+        const left = {
+          x: p2.x - headLen * Math.cos(angle - Math.PI / 6),
+          y: p2.y - headLen * Math.sin(angle - Math.PI / 6),
+        };
+        const right = {
+          x: p2.x - headLen * Math.cos(angle + Math.PI / 6),
+          y: p2.y - headLen * Math.sin(angle + Math.PI / 6),
+        };
+        page.drawLine({ start: p2, end: left, thickness, color });
+        page.drawLine({ start: p2, end: right, thickness, color });
+      }
+    }
+  }
+
+  // 3. Free Text Boxes
+  for (const tb of ann.texts) {
+    if (!tb.text.trim()) continue;
+    const c = hexToRgb(tb.color);
+    const color = rgb(c.r, c.g, c.b);
+    const fontSize = Math.max(8, tb.fontSize * scaleFactor);
+    const lines = tb.text.split('\n');
+    const origin = mapPoint(tb.x, tb.y);
+    lines.forEach((line, lineIdx) => {
+      const safeLine = line.replace(/[^\x20-\xFF]/g, ' ');
+      page.drawText(safeLine, {
+        x: origin.x,
+        y: origin.y - fontSize * (lineIdx + 1),
+        size: fontSize,
+        font,
+        color,
+      });
+    });
+  }
+
+  // 4. Contextual Sticky Notes (compact callout box on exported PDF)
+  for (const note of ann.notes) {
+    const origin = mapPoint(note.x, note.y);
+    const c = hexToRgb(note.color);
+    const accent = rgb(c.r, c.g, c.b);
+    const snippet = note.text.trim().replace(/[^\x20-\xFF]/g, ' ').slice(0, 64);
+    const boxW = Math.min(180, Math.max(90, snippet.length * 4.6 + 18));
+    const boxH = 22;
+    const bx = Math.min(width - boxW - 8, Math.max(8, origin.x));
+    const by = Math.min(height - boxH - 8, Math.max(8, origin.y - boxH));
+    page.drawRectangle({
+      x: bx,
+      y: by,
+      width: boxW,
+      height: boxH,
+      color: rgb(0.99, 0.97, 0.88),
+      borderColor: accent,
+      borderWidth: 0.9,
+    });
+    if (snippet) {
+      page.drawText(snippet, {
+        x: bx + 6,
+        y: by + 7,
+        size: 8.5,
+        font,
+        color: rgb(0.15, 0.16, 0.18),
+      });
+    }
+  }
+}
+
 /**
- * Bakes all digital ink strokes, highlighter passes, shapes, text boxes, and sticky notes
- * onto the real PDF binary for clean universal export.
+ * Bakes all digital ink strokes, highlighter passes, shapes, text boxes, sticky notes,
+ * and any written side sheets onto the real PDF binary for clean universal export.
  */
 export async function exportAnnotatedPdf(
   pdfBytes: ArrayBuffer,
-  annotations: PdfAnnotationsMap
+  annotations: PdfAnnotationsMap,
+  sideSheets?: PdfSideSheetsMap,
+  strokeMode: StylusStrokeMode = 'uniform'
 ): Promise<Uint8Array> {
   const doc = await PDFDocument.load(pdfBytes.slice(0), { ignoreEncryption: true });
   const font = await doc.embedFont(StandardFonts.Helvetica);
-  const pages = doc.getPages();
+  const originalPages = [...doc.getPages()];
+  let insertedOffset = 0;
 
-  pages.forEach((page, idx) => {
+  originalPages.forEach((page, idx) => {
     const ann = annotations[String(idx)] ?? emptyPageAnnotations();
-    const { width, height } = page.getSize();
-    const rotation = ((page.getRotation().angle % 360) + 360) % 360;
+    bakeAnnotationsOntoPage(page, ann, font, strokeMode);
 
-    // Map normalized screen coordinates (top-left origin 0..1) into PDF user space (bottom-left origin)
-    const mapPoint = (nx: number, ny: number): { x: number; y: number } => {
-      switch (rotation) {
-        case 90:
-          return { x: ny * width, y: nx * height };
-        case 180:
-          return { x: (1 - nx) * width, y: ny * height };
-        case 270:
-          return { x: (1 - ny) * width, y: (1 - nx) * height };
-        default:
-          return { x: nx * width, y: (1 - ny) * height };
-      }
-    };
+    // Insert any non-empty side sheets immediately after their paired PDF page
+    const sheets = sideSheets?.[String(idx)] ?? [];
+    const writtenSheets = sheets.filter((s) => countPageAnnotations(s.annotations) > 0);
+    if (writtenSheets.length > 0) {
+      const { width, height } = page.getSize();
+      const rotation = ((page.getRotation().angle % 360) + 360) % 360;
+      const visualW = rotation === 90 || rotation === 270 ? height : width;
+      const visualH = rotation === 90 || rotation === 270 ? width : height;
+      const sideW = Math.max(420, Math.round(visualW * 0.86));
 
-    const visualWidth = rotation === 90 || rotation === 270 ? height : width;
-    const scaleFactor = visualWidth / 800;
-
-    // 1. Highlighter & Pen strokes
-    for (const stroke of ann.strokes) {
-      if (stroke.points.length === 0) continue;
-      const c = hexToRgb(stroke.color);
-      const color = rgb(c.r, c.g, c.b);
-      const opacity = stroke.tool === 'highlighter' ? 0.32 : 0.96;
-
-      if (stroke.points.length === 1) {
-        const p = mapPoint(stroke.points[0].x, stroke.points[0].y);
-        page.drawCircle({
-          x: p.x,
-          y: p.y,
-          size: Math.max(0.8, stroke.width * scaleFactor * 0.5),
-          color,
-          opacity,
-        });
-        continue;
-      }
-
-      for (let i = 1; i < stroke.points.length; i++) {
-        const a = stroke.points[i - 1];
-        const b = stroke.points[i];
-        const p1 = mapPoint(a.x, a.y);
-        const p2 = mapPoint(b.x, b.y);
-        const avgPressure = (a.pressure + b.pressure) / 2;
-        const pressureMult =
-          stroke.tool === 'highlighter' ? 1 : 0.55 + Math.min(1, Math.max(0.1, avgPressure)) * 0.9;
-        page.drawLine({
-          start: p1,
-          end: p2,
-          thickness: Math.max(0.8, stroke.width * scaleFactor * pressureMult),
-          color,
-          opacity,
-        });
-      }
-    }
-
-    // 2. Geometric Shapes
-    for (const sh of ann.shapes) {
-      const c = hexToRgb(sh.color);
-      const color = rgb(c.r, c.g, c.b);
-      const p1 = mapPoint(sh.x1, sh.y1);
-      const p2 = mapPoint(sh.x2, sh.y2);
-      const thickness = Math.max(1, sh.strokeWidth * scaleFactor);
-
-      if (sh.kind === 'rect') {
-        page.drawRectangle({
-          x: Math.min(p1.x, p2.x),
-          y: Math.min(p1.y, p2.y),
-          width: Math.abs(p2.x - p1.x),
-          height: Math.abs(p2.y - p1.y),
-          borderColor: color,
-          borderWidth: thickness,
-        });
-      } else if (sh.kind === 'ellipse') {
-        page.drawEllipse({
-          x: (p1.x + p2.x) / 2,
-          y: (p1.y + p2.y) / 2,
-          xScale: Math.abs(p2.x - p1.x) / 2,
-          yScale: Math.abs(p2.y - p1.y) / 2,
-          borderColor: color,
-          borderWidth: thickness,
-        });
-      } else {
-        page.drawLine({ start: p1, end: p2, thickness, color });
-        if (sh.kind === 'arrow') {
-          const angle = Math.atan2(p2.y - p1.y, p2.x - p1.x);
-          const headLen = Math.max(7, thickness * 4.5);
-          const left = {
-            x: p2.x - headLen * Math.cos(angle - Math.PI / 6),
-            y: p2.y - headLen * Math.sin(angle - Math.PI / 6),
-          };
-          const right = {
-            x: p2.x - headLen * Math.cos(angle + Math.PI / 6),
-            y: p2.y - headLen * Math.sin(angle + Math.PI / 6),
-          };
-          page.drawLine({ start: p2, end: left, thickness, color });
-          page.drawLine({ start: p2, end: right, thickness, color });
-        }
-      }
-    }
-
-    // 3. Free Text Boxes
-    for (const tb of ann.texts) {
-      if (!tb.text.trim()) continue;
-      const c = hexToRgb(tb.color);
-      const color = rgb(c.r, c.g, c.b);
-      const fontSize = Math.max(8, tb.fontSize * scaleFactor);
-      const lines = tb.text.split('\n');
-      const origin = mapPoint(tb.x, tb.y);
-      lines.forEach((line, lineIdx) => {
-        // Strip characters unsupported by StandardFonts WinAnsi gracefully
-        const safeLine = line.replace(/[^\x20-\xFF]/g, ' ');
-        page.drawText(safeLine, {
-          x: origin.x,
-          y: origin.y - fontSize * (lineIdx + 1),
-          size: fontSize,
-          font,
-          color,
-        });
+      writtenSheets.forEach((sheet, sIdx) => {
+        const insertAt = idx + 1 + insertedOffset;
+        const sidePage = doc.insertPage(insertAt, [sideW, visualH]);
+        insertedOffset++;
+        const label =
+          writtenSheets.length > 1
+            ? `Folha ao lado · Pag. ${idx + 1} (${sIdx + 1}/${writtenSheets.length})`
+            : `Folha ao lado · Pag. ${idx + 1}`;
+        drawTemplateOnPage(sidePage, sheet.template, font, label);
+        bakeAnnotationsOntoPage(sidePage, sheet.annotations, font, strokeMode);
       });
-    }
-
-    // 4. Contextual Sticky Notes (compact callout box on exported PDF)
-    for (const note of ann.notes) {
-      const origin = mapPoint(note.x, note.y);
-      const c = hexToRgb(note.color);
-      const accent = rgb(c.r, c.g, c.b);
-      const snippet = note.text.trim().replace(/[^\x20-\xFF]/g, ' ').slice(0, 64);
-      const boxW = Math.min(180, Math.max(90, snippet.length * 4.6 + 18));
-      const boxH = 22;
-      const bx = Math.min(width - boxW - 8, Math.max(8, origin.x));
-      const by = Math.min(height - boxH - 8, Math.max(8, origin.y - boxH));
-      page.drawRectangle({
-        x: bx,
-        y: by,
-        width: boxW,
-        height: boxH,
-        color: rgb(0.99, 0.97, 0.88),
-        borderColor: accent,
-        borderWidth: 0.9,
-      });
-      if (snippet) {
-        page.drawText(snippet, {
-          x: bx + 6,
-          y: by + 7,
-          size: 8.5,
-          font,
-          color: rgb(0.15, 0.16, 0.18),
-        });
-      }
     }
   });
 

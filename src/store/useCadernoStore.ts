@@ -6,6 +6,7 @@ import {
   Discipline,
   DreamGoal,
   ErrorCategory,
+  FocusCyclePreset,
   FocusSession,
   PrimeTimeBlock,
   PrimeTimeWindow,
@@ -23,7 +24,7 @@ import {
   UnifiedReviewItem,
 } from './types';
 import { DEFAULT_STYLUS_PREFS } from './stylusEngine';
-import { createSeedAcademicState } from './seedData';
+import { createEmptyAcademicState, createStudentVaultState } from './seedData';
 import {
   addDaysIso,
   computeSrsSchedule,
@@ -35,11 +36,20 @@ import {
 } from './helpers';
 import { playSubtleChime } from './sound';
 
-const ACADEMIC_STORAGE_KEY = 'caderno.academic.v1';
+const ACADEMIC_STORAGE_KEY = 'caderno.academic.v3';
+const PREV_ACADEMIC_STORAGE_KEY = 'caderno.academic.v2';
 const UI_PREFS_STORAGE_KEY = 'caderno.ui.v1';
 
 const DEFAULT_PRIME_BLOCKS: PrimeTimeBlock[] = [
   { id: 'pt_manha', startHour: 8, endHour: 12 },
+];
+
+const DEFAULT_CYCLE_PRESETS: FocusCyclePreset[] = [
+  { id: 'cy_90_16_0', focusMinutes: 90, breakMinutes: 16, repeats: 0 },
+  { id: 'cy_90_10_0', focusMinutes: 90, breakMinutes: 10, repeats: 0 },
+  { id: 'cy_90_10_3', focusMinutes: 90, breakMinutes: 10, repeats: 3 },
+  { id: 'cy_50_10_2', focusMinutes: 50, breakMinutes: 10, repeats: 2 },
+  { id: 'cy_25_5_3', focusMinutes: 25, breakMinutes: 5, repeats: 3 },
 ];
 
 const DEFAULT_UI_PREFS: UiPreferences = {
@@ -50,31 +60,109 @@ const DEFAULT_UI_PREFS: UiPreferences = {
   primeTimeWindow: 'manha',
   primeTimeBlocks: DEFAULT_PRIME_BLOCKS,
   stylus: DEFAULT_STYLUS_PREFS,
+  cyclePresets: DEFAULT_CYCLE_PRESETS,
 };
 
 function loadAcademicState(): AcademicState {
   try {
     const raw = localStorage.getItem(ACADEMIC_STORAGE_KEY);
-    if (!raw) return createSeedAcademicState();
-    const parsed = JSON.parse(raw) as AcademicState;
-    if (
-      parsed &&
-      Array.isArray(parsed.semesters) &&
-      Array.isArray(parsed.disciplines) &&
-      Array.isArray(parsed.assessments) &&
-      Array.isArray(parsed.tasks) &&
-      Array.isArray(parsed.sessions)
-    ) {
-      return {
-        ...parsed,
-        standaloneErrors: Array.isArray(parsed.standaloneErrors) ? parsed.standaloneErrors : [],
-        dream: parsed.dream ?? createSeedAcademicState().dream,
-      };
+    if (raw) {
+      const parsed = JSON.parse(raw) as AcademicState;
+      if (
+        parsed &&
+        Array.isArray(parsed.semesters) &&
+        Array.isArray(parsed.disciplines) &&
+        Array.isArray(parsed.assessments) &&
+        Array.isArray(parsed.tasks) &&
+        Array.isArray(parsed.sessions)
+      ) {
+        const hydrated: AcademicState = {
+          ...parsed,
+          standaloneErrors: Array.isArray(parsed.standaloneErrors) ? parsed.standaloneErrors : [],
+          dream: parsed.dream ?? createStudentVaultState().dream,
+        };
+
+        // One-time seamless update: mark OROC presentation as already completed
+        const needsOrocUpdate =
+          hydrated.assessments.some(
+            (a) => a.id === 'ass_cs_oroc' && a.title.includes('slides até 15/12')
+          ) ||
+          hydrated.tasks.some((t) => t.id === 'task_cs_oroc_slides') ||
+          hydrated.dream.milestones.some((m) => m.id === 'ms_oroc_ma');
+
+        if (needsOrocUpdate) {
+          const orocTopic = 'CP2 — Regulação Nacional e Setor Público (CNC, OCC, OROC, SNC-AP)';
+          return {
+            ...hydrated,
+            disciplines: hydrated.disciplines.map((d) =>
+              d.id === 'disc_cs'
+                ? {
+                    ...d,
+                    completedTopics: d.completedTopics?.includes(orocTopic)
+                      ? d.completedTopics
+                      : [...(d.completedTopics ?? []), orocTopic],
+                  }
+                : d
+            ),
+            assessments: hydrated.assessments.map((a) =>
+              a.id === 'ass_cs_oroc' && a.status === 'Agendada'
+                ? {
+                    ...a,
+                    title: 'Apresentação OROC — Grupo 14 (realizada · nota pendente)',
+                    date: '2026-11-28',
+                  }
+                : a
+            ),
+            tasks: hydrated.tasks.filter((t) => t.id !== 'task_cs_oroc_slides'),
+            dream: {
+              ...hydrated.dream,
+              milestones: hydrated.dream.milestones.flatMap((m) =>
+                m.id === 'ms_oroc_ma'
+                  ? [
+                      {
+                        id: 'ms_oroc',
+                        label: 'Apresentação OROC — Grupo 14 (Contabilidade e Sociedade)',
+                        done: true,
+                      },
+                      {
+                        id: 'ms_ma_2',
+                        label: 'Fazer 2.ª Frequência de Matemática Aplicada (16/12 · mín. 8,0)',
+                        done: false,
+                      },
+                    ]
+                  : [m]
+              ),
+            },
+          };
+        }
+
+        return hydrated;
+      }
+    }
+
+    // Preserve any user-created v2 data if they had already added disciplines
+    const prevRaw = localStorage.getItem(PREV_ACADEMIC_STORAGE_KEY);
+    if (prevRaw) {
+      const prev = JSON.parse(prevRaw) as AcademicState;
+      if (
+        prev &&
+        Array.isArray(prev.disciplines) &&
+        prev.disciplines.length > 0 &&
+        Array.isArray(prev.assessments) &&
+        Array.isArray(prev.tasks) &&
+        Array.isArray(prev.sessions)
+      ) {
+        return {
+          ...prev,
+          standaloneErrors: Array.isArray(prev.standaloneErrors) ? prev.standaloneErrors : [],
+          dream: prev.dream ?? createStudentVaultState().dream,
+        };
+      }
     }
   } catch {
-    // Fallback to clean seed state if localStorage is corrupted
+    // Fallback to student's ESGT vault baseline if localStorage is unavailable or corrupted
   }
-  return createSeedAcademicState();
+  return createStudentVaultState();
 }
 
 function loadUiPrefs(): UiPreferences {
@@ -140,6 +228,25 @@ function loadUiPrefs(): UiPreferences {
           : 0,
     };
 
+    const validCyclePresets = Array.isArray(parsed.cyclePresets)
+      ? parsed.cyclePresets
+          .filter(
+            (p): p is FocusCyclePreset =>
+              Boolean(p) &&
+              typeof p.id === 'string' &&
+              typeof p.focusMinutes === 'number' &&
+              typeof p.breakMinutes === 'number' &&
+              typeof p.repeats === 'number' &&
+              p.focusMinutes >= 5 &&
+              p.focusMinutes <= 120 &&
+              p.breakMinutes >= 0 &&
+              p.breakMinutes <= 30 &&
+              p.repeats >= 0 &&
+              p.repeats <= 8
+          )
+          .slice(0, 6)
+      : null;
+
     return {
       theme,
       themeConfirmed: Boolean(parsed.themeConfirmed),
@@ -151,6 +258,10 @@ function loadUiPrefs(): UiPreferences {
       primeTimeWindow,
       primeTimeBlocks,
       stylus,
+      cyclePresets:
+        validCyclePresets && validCyclePresets.length > 0
+          ? validCyclePresets
+          : DEFAULT_CYCLE_PRESETS,
     };
   } catch {
     return DEFAULT_UI_PREFS;
@@ -162,6 +273,10 @@ export interface FocusTimerState {
   mode: 'countdown' | 'stopwatch';
   studyMode: StudyMode;
   showBreakOffer: boolean;
+  focusMinutes: number;
+  breakMinutes: number;
+  repeats: number;
+  currentCycle: number;
   targetMinutes: number;
   secondsLeft: number;
   isRunning: boolean;
@@ -198,6 +313,10 @@ export function useCadernoStore() {
       mode: 'countdown',
       studyMode: 'output',
       showBreakOffer: false,
+      focusMinutes: prefs.defaultFocusMinutes,
+      breakMinutes: 10,
+      repeats: 0,
+      currentCycle: 1,
       targetMinutes: prefs.defaultFocusMinutes,
       secondsLeft: prefs.defaultFocusMinutes * 60,
       isRunning: false,
@@ -220,7 +339,7 @@ export function useCadernoStore() {
     }
   }, [academic]);
 
-  // Sync separate UI preferences & DOM theme attribute
+  // Sync separate UI preferences, DOM theme attribute & PWA titlebar theme-color
   useEffect(() => {
     try {
       localStorage.setItem(UI_PREFS_STORAGE_KEY, JSON.stringify(uiPrefs));
@@ -232,6 +351,15 @@ export function useCadernoStore() {
       document.documentElement.classList.add('dark');
     } else {
       document.documentElement.classList.remove('dark');
+    }
+    const themeColorMap: Record<ThemeId, string> = {
+      papel: '#F8F8F6',
+      sepia: '#F3EFE6',
+      noite: '#111214',
+    };
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', themeColorMap[uiPrefs.theme]);
     }
   }, [uiPrefs]);
 
@@ -309,8 +437,10 @@ export function useCadernoStore() {
       if (prev.hasStarted) return prev;
       return {
         ...prev,
+        focusMinutes: minutes,
         targetMinutes: minutes,
         secondsLeft: minutes * 60,
+        currentCycle: 1,
       };
     });
   }, []);
@@ -466,6 +596,11 @@ export function useCadernoStore() {
         disciplines: [...prev.disciplines, newDisc],
       }));
       setSelectedDisciplineId(newDisc.id);
+      setTimer((prev) =>
+        !prev.hasStarted && !prev.selectedDisciplineId
+          ? { ...prev, selectedDisciplineId: newDisc.id }
+          : prev
+      );
       return newDisc.id;
     },
     []
@@ -527,13 +662,24 @@ export function useCadernoStore() {
   }, []);
 
   const deleteDiscipline = useCallback((disciplineId: string) => {
-    setAcademic((prev) => ({
-      ...prev,
-      disciplines: prev.disciplines.filter((d) => d.id !== disciplineId),
-      assessments: prev.assessments.filter((a) => a.disciplineId !== disciplineId),
-      tasks: prev.tasks.filter((t) => t.disciplineId !== disciplineId),
-      standaloneErrors: prev.standaloneErrors.filter((e) => e.disciplineId !== disciplineId),
-    }));
+    setAcademic((prev) => {
+      const nextDisciplines = prev.disciplines.filter((d) => d.id !== disciplineId);
+      setTimer((tPrev) => {
+        if (tPrev.selectedDisciplineId !== disciplineId) return tPrev;
+        return {
+          ...tPrev,
+          selectedDisciplineId: nextDisciplines[0]?.id ?? '',
+          selectedTaskId: '',
+        };
+      });
+      return {
+        ...prev,
+        disciplines: nextDisciplines,
+        assessments: prev.assessments.filter((a) => a.disciplineId !== disciplineId),
+        tasks: prev.tasks.filter((t) => t.disciplineId !== disciplineId),
+        standaloneErrors: prev.standaloneErrors.filter((e) => e.disciplineId !== disciplineId),
+      };
+    });
   }, []);
 
   // --- Assessments & Questions (Material <-> Plano <-> Correção <-> Revisão) ---
@@ -1048,7 +1194,7 @@ export function useCadernoStore() {
     }));
   }, []);
 
-  // Handle natural countdown completion (focus -> log + chime + break offer; break -> chime + idle)
+  // Handle natural countdown completion (multi-cycle Focus <-> Break + session logging)
   useEffect(() => {
     if (
       !timer.hasStarted ||
@@ -1063,10 +1209,12 @@ export function useCadernoStore() {
       playSubtleChime();
     }
 
+    const totalCycles = timer.repeats + 1;
+
     if (timer.phase === 'focus') {
       const exactSeconds = timer.targetMinutes * 60;
       const discId =
-        timer.selectedDisciplineId || academic.disciplines[0]?.id || 'disc_am2';
+        timer.selectedDisciplineId || academic.disciplines[0]?.id || '';
       logFocusSession({
         disciplineId: discId,
         taskId: timer.selectedTaskId || undefined,
@@ -1074,31 +1222,86 @@ export function useCadernoStore() {
         durationSeconds: exactSeconds,
         studyMode: timer.studyMode,
       });
-      setTimer((prev) => ({
-        ...prev,
-        phase: 'focus',
-        secondsLeft: prev.targetMinutes * 60,
-        isRunning: false,
-        hasStarted: false,
-        elapsedSeconds: 0,
-        accumulatedMs: 0,
-        runStartedAtMs: null,
-        showBreakOffer: true,
-      }));
+
+      const hasMoreCycles = timer.currentCycle < totalCycles;
+
+      if (hasMoreCycles && timer.breakMinutes > 0) {
+        setTimer((prev) => ({
+          ...prev,
+          phase: 'break',
+          mode: 'countdown',
+          showBreakOffer: false,
+          targetMinutes: prev.breakMinutes,
+          secondsLeft: prev.breakMinutes * 60,
+          isRunning: true,
+          hasStarted: true,
+          elapsedSeconds: 0,
+          accumulatedMs: 0,
+          runStartedAtMs: Date.now(),
+        }));
+      } else if (hasMoreCycles && timer.breakMinutes === 0) {
+        setTimer((prev) => ({
+          ...prev,
+          phase: 'focus',
+          mode: 'countdown',
+          currentCycle: prev.currentCycle + 1,
+          showBreakOffer: false,
+          targetMinutes: prev.focusMinutes,
+          secondsLeft: prev.focusMinutes * 60,
+          isRunning: true,
+          hasStarted: true,
+          elapsedSeconds: 0,
+          accumulatedMs: 0,
+          runStartedAtMs: Date.now(),
+        }));
+      } else {
+        setTimer((prev) => ({
+          ...prev,
+          phase: 'focus',
+          currentCycle: 1,
+          targetMinutes: prev.focusMinutes,
+          secondsLeft: prev.focusMinutes * 60,
+          isRunning: false,
+          hasStarted: false,
+          elapsedSeconds: 0,
+          accumulatedMs: 0,
+          runStartedAtMs: null,
+          showBreakOffer: true,
+        }));
+      }
     } else {
-      setTimer((prev) => ({
-        ...prev,
-        phase: 'focus',
-        mode: 'countdown',
-        targetMinutes: uiPrefs.defaultFocusMinutes,
-        secondsLeft: uiPrefs.defaultFocusMinutes * 60,
-        isRunning: false,
-        hasStarted: false,
-        elapsedSeconds: 0,
-        accumulatedMs: 0,
-        runStartedAtMs: null,
-        showBreakOffer: false,
-      }));
+      const hasNextCycle = timer.currentCycle < totalCycles;
+      if (hasNextCycle) {
+        setTimer((prev) => ({
+          ...prev,
+          phase: 'focus',
+          mode: 'countdown',
+          currentCycle: prev.currentCycle + 1,
+          targetMinutes: prev.focusMinutes,
+          secondsLeft: prev.focusMinutes * 60,
+          isRunning: true,
+          hasStarted: true,
+          elapsedSeconds: 0,
+          accumulatedMs: 0,
+          runStartedAtMs: Date.now(),
+          showBreakOffer: false,
+        }));
+      } else {
+        setTimer((prev) => ({
+          ...prev,
+          phase: 'focus',
+          mode: 'countdown',
+          currentCycle: 1,
+          targetMinutes: prev.focusMinutes,
+          secondsLeft: prev.focusMinutes * 60,
+          isRunning: false,
+          hasStarted: false,
+          elapsedSeconds: 0,
+          accumulatedMs: 0,
+          runStartedAtMs: null,
+          showBreakOffer: false,
+        }));
+      }
     }
   }, [
     timer.hasStarted,
@@ -1107,28 +1310,108 @@ export function useCadernoStore() {
     timer.secondsLeft,
     timer.phase,
     timer.targetMinutes,
+    timer.focusMinutes,
+    timer.breakMinutes,
+    timer.repeats,
+    timer.currentCycle,
     timer.selectedDisciplineId,
     timer.selectedTaskId,
     timer.studyMode,
     academic.disciplines,
     uiPrefs.soundEnabled,
-    uiPrefs.defaultFocusMinutes,
     logFocusSession,
   ]);
 
   const selectTimerDuration = useCallback((minutes: number) => {
+    const clamped = Math.max(5, Math.min(120, Math.round(minutes)));
     setTimer((prev) => ({
       ...prev,
       phase: 'focus',
       mode: 'countdown',
       showBreakOffer: false,
-      targetMinutes: minutes,
-      secondsLeft: minutes * 60,
+      focusMinutes: clamped,
+      currentCycle: 1,
+      targetMinutes: clamped,
+      secondsLeft: clamped * 60,
       isRunning: false,
       hasStarted: false,
       elapsedSeconds: 0,
       accumulatedMs: 0,
       runStartedAtMs: null,
+    }));
+  }, []);
+
+  const configureFocusCycle = useCallback(
+    (patch: { focusMinutes?: number; breakMinutes?: number; repeats?: number }) => {
+      setTimer((prev) => {
+        if (prev.hasStarted) return prev;
+        const focusMinutes =
+          patch.focusMinutes !== undefined
+            ? Math.max(5, Math.min(120, Math.round(patch.focusMinutes)))
+            : prev.focusMinutes;
+        const breakMinutes =
+          patch.breakMinutes !== undefined
+            ? Math.max(0, Math.min(30, Math.round(patch.breakMinutes)))
+            : prev.breakMinutes;
+        const repeats =
+          patch.repeats !== undefined
+            ? Math.max(0, Math.min(8, Math.round(patch.repeats)))
+            : prev.repeats;
+        return {
+          ...prev,
+          phase: 'focus',
+          mode: 'countdown',
+          showBreakOffer: false,
+          focusMinutes,
+          breakMinutes,
+          repeats,
+          currentCycle: 1,
+          targetMinutes: focusMinutes,
+          secondsLeft: focusMinutes * 60,
+          isRunning: false,
+          hasStarted: false,
+          elapsedSeconds: 0,
+          accumulatedMs: 0,
+          runStartedAtMs: null,
+        };
+      });
+    },
+    []
+  );
+
+  const applyFocusCyclePreset = useCallback(
+    (preset: { focusMinutes: number; breakMinutes: number; repeats: number }) => {
+      configureFocusCycle(preset);
+    },
+    [configureFocusCycle]
+  );
+
+  const saveFocusCyclePreset = useCallback(() => {
+    setUiPrefs((prev) => {
+      const exists = prev.cyclePresets.some(
+        (p) =>
+          p.focusMinutes === timer.focusMinutes &&
+          p.breakMinutes === timer.breakMinutes &&
+          p.repeats === timer.repeats
+      );
+      if (exists) return prev;
+      const created: FocusCyclePreset = {
+        id: createId('cy'),
+        focusMinutes: timer.focusMinutes,
+        breakMinutes: timer.breakMinutes,
+        repeats: timer.repeats,
+      };
+      return {
+        ...prev,
+        cyclePresets: [created, ...prev.cyclePresets].slice(0, 6),
+      };
+    });
+  }, [timer.focusMinutes, timer.breakMinutes, timer.repeats]);
+
+  const removeFocusCyclePreset = useCallback((id: string) => {
+    setUiPrefs((prev) => ({
+      ...prev,
+      cyclePresets: prev.cyclePresets.filter((p) => p.id !== id),
     }));
   }, []);
 
@@ -1138,6 +1421,7 @@ export function useCadernoStore() {
       phase: 'focus',
       mode: 'stopwatch',
       showBreakOffer: false,
+      currentCycle: 1,
       isRunning: false,
       hasStarted: false,
       elapsedSeconds: 0,
@@ -1171,20 +1455,41 @@ export function useCadernoStore() {
   }, []);
 
   const endBreakTimer = useCallback(() => {
-    setTimer((prev) => ({
-      ...prev,
-      phase: 'focus',
-      mode: 'countdown',
-      showBreakOffer: false,
-      targetMinutes: uiPrefs.defaultFocusMinutes,
-      secondsLeft: uiPrefs.defaultFocusMinutes * 60,
-      isRunning: false,
-      hasStarted: false,
-      elapsedSeconds: 0,
-      accumulatedMs: 0,
-      runStartedAtMs: null,
-    }));
-  }, [uiPrefs.defaultFocusMinutes]);
+    setTimer((prev) => {
+      const totalCycles = prev.repeats + 1;
+      const hasNextCycle = prev.currentCycle < totalCycles;
+      if (hasNextCycle) {
+        return {
+          ...prev,
+          phase: 'focus',
+          mode: 'countdown',
+          showBreakOffer: false,
+          currentCycle: prev.currentCycle + 1,
+          targetMinutes: prev.focusMinutes,
+          secondsLeft: prev.focusMinutes * 60,
+          isRunning: true,
+          hasStarted: true,
+          elapsedSeconds: 0,
+          accumulatedMs: 0,
+          runStartedAtMs: Date.now(),
+        };
+      }
+      return {
+        ...prev,
+        phase: 'focus',
+        mode: 'countdown',
+        showBreakOffer: false,
+        currentCycle: 1,
+        targetMinutes: prev.focusMinutes,
+        secondsLeft: prev.focusMinutes * 60,
+        isRunning: false,
+        hasStarted: false,
+        elapsedSeconds: 0,
+        accumulatedMs: 0,
+        runStartedAtMs: null,
+      };
+    });
+  }, []);
 
   const dismissBreakOffer = useCallback(() => {
     setTimer((prev) => ({
@@ -1295,7 +1600,9 @@ export function useCadernoStore() {
       ...prev,
       phase: 'focus',
       showBreakOffer: false,
-      secondsLeft: prev.targetMinutes * 60,
+      currentCycle: 1,
+      targetMinutes: prev.focusMinutes,
+      secondsLeft: prev.focusMinutes * 60,
       isRunning: false,
       hasStarted: false,
       elapsedSeconds: 0,
@@ -1329,7 +1636,7 @@ export function useCadernoStore() {
 
       if (exactSeconds > 0) {
         const discId =
-          timer.selectedDisciplineId || academic.disciplines[0]?.id || 'disc_am2';
+          timer.selectedDisciplineId || academic.disciplines[0]?.id || '';
         logFocusSession({
           disciplineId: discId,
           taskId: timer.selectedTaskId || undefined,
@@ -1353,7 +1660,9 @@ export function useCadernoStore() {
       setTimer((prev) => ({
         ...prev,
         phase: 'focus',
-        secondsLeft: prev.targetMinutes * 60,
+        currentCycle: 1,
+        targetMinutes: prev.focusMinutes,
+        secondsLeft: prev.focusMinutes * 60,
         isRunning: false,
         hasStarted: false,
         elapsedSeconds: 0,
@@ -1445,7 +1754,7 @@ export function useCadernoStore() {
       setAcademic({
         ...parsed,
         standaloneErrors: Array.isArray(parsed.standaloneErrors) ? parsed.standaloneErrors : [],
-        dream: parsed.dream ?? createSeedAcademicState().dream,
+        dream: parsed.dream ?? createEmptyAcademicState().dream,
       });
       return { ok: true, message: 'Dados importados com sucesso.' };
     } catch {
@@ -1453,36 +1762,35 @@ export function useCadernoStore() {
     }
   }, []);
 
-  const restoreDemoData = useCallback(() => {
-    setAcademic(createSeedAcademicState());
+  const clearAllAcademicData = useCallback(() => {
+    setAcademic(createEmptyAcademicState());
+    setSelectedDisciplineId(null);
+    setSelectedAssessmentId(null);
+    setSelectedReviewKey(null);
+    setTimer((prev) => ({
+      ...prev,
+      selectedDisciplineId: '',
+      selectedTaskId: '',
+    }));
   }, []);
 
-  const clearAllAcademicData = useCallback(() => {
-    const today = getTodayIso();
-    setAcademic({
-      semesters: [
-        {
-          id: createId('sem'),
-          name: 'Semestre Atual',
-          active: true,
-          startDate: today,
-          endDate: addDaysIso(today, 120),
-        },
-      ],
-      disciplines: [],
-      assessments: [],
-      standaloneErrors: [],
-      tasks: [],
-      sessions: [],
-      dream: {
-        title: 'Definir objetivo académico',
-        institution: '',
-        targetAverage: 16.0,
-        horizonDate: addDaysIso(today, 180),
-        motivation: '',
-        milestones: [],
-      },
-    });
+  const restoreStudentVaultData = useCallback(() => {
+    const fresh = createStudentVaultState();
+    setAcademic(fresh);
+    setSelectedDisciplineId(fresh.disciplines[0]?.id ?? null);
+    setSelectedAssessmentId(null);
+    setSelectedReviewKey(null);
+    const firstTodayTask = fresh.tasks.find((t) => t.inToday && !t.completed);
+    setTimer((prev) =>
+      prev.hasStarted
+        ? prev
+        : {
+            ...prev,
+            selectedTaskId: firstTodayTask?.id ?? '',
+            selectedDisciplineId:
+              firstTodayTask?.disciplineId ?? fresh.disciplines[0]?.id ?? '',
+          }
+    );
   }, []);
 
   return {
@@ -1541,6 +1849,10 @@ export function useCadernoStore() {
     clearDisciplineNextStep,
     timer,
     selectTimerDuration,
+    configureFocusCycle,
+    applyFocusCyclePreset,
+    saveFocusCyclePreset,
+    removeFocusCyclePreset,
     selectStopwatchMode,
     setTimerStudyMode,
     startBreakTimer,
@@ -1559,8 +1871,8 @@ export function useCadernoStore() {
     removeDreamMilestone,
     exportAcademicJson,
     importAcademicJson,
-    restoreDemoData,
     clearAllAcademicData,
+    restoreStudentVaultData,
   };
 }
 

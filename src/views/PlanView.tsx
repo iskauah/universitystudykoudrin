@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   ArrowRight,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Plus,
@@ -40,6 +41,10 @@ export function PlanView({ store, onOpenNewTaskModal }: PlanViewProps) {
   const [mode, setMode] = useState<'agenda' | 'calendario'>('agenda');
   const [disciplineFilter, setDisciplineFilter] = useState<string>('all');
   const [showCompleted, setShowCompleted] = useState(false);
+  const [showAllAssessments, setShowAllAssessments] = useState(false);
+  const [expandedAssessmentId, setExpandedAssessmentId] = useState<string | null | undefined>(
+    undefined
+  );
 
   // Daily interleaving controls
   const [interleaveBlockCount, setInterleaveBlockCount] = useState<3 | 4 | 5>(4);
@@ -130,6 +135,25 @@ export function PlanView({ store, onOpenNewTaskModal }: PlanViewProps) {
       })
       .sort((a, b) => a.date.localeCompare(b.date));
   }, [store.academic.assessments, disciplineFilter]);
+
+  const DEFAULT_VISIBLE_ASSESSMENTS = 5;
+  const visibleAssessments = useMemo(() => {
+    if (showAllAssessments || upcomingAssessments.length <= DEFAULT_VISIBLE_ASSESSMENTS) {
+      return upcomingAssessments;
+    }
+    return upcomingAssessments.slice(0, DEFAULT_VISIBLE_ASSESSMENTS);
+  }, [upcomingAssessments, showAllAssessments]);
+
+  const effectiveExpandedAssessmentId = useMemo(() => {
+    if (expandedAssessmentId === null) return null;
+    if (
+      expandedAssessmentId &&
+      visibleAssessments.some((a) => a.id === expandedAssessmentId)
+    ) {
+      return expandedAssessmentId;
+    }
+    return visibleAssessments[0]?.id ?? null;
+  }, [expandedAssessmentId, visibleAssessments]);
 
   const filteredTasks = useMemo(() => {
     return store.academic.tasks
@@ -687,14 +711,21 @@ export function PlanView({ store, onOpenNewTaskModal }: PlanViewProps) {
 
           {/* Right: Upcoming Assessment Deadlines from Material (5 cols) */}
           <section aria-label="Prazos de avaliações" className="lg:col-span-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="text-base font-semibold text-[var(--ink)]">
-                Avaliações e prazos
-              </h2>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-baseline gap-2 min-w-0">
+                <h2 className="text-base font-semibold text-[var(--ink)] truncate">
+                  Avaliações e prazos
+                </h2>
+                {upcomingAssessments.length > 0 && (
+                  <span className="font-mono-num text-xs text-[var(--ink-3)] shrink-0">
+                    {upcomingAssessments.length}
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={() => store.setActiveSection('material')}
-                className="text-xs text-[var(--ink-2)] hover:text-[var(--ink)] inline-flex items-center gap-1"
+                className="text-xs text-[var(--ink-2)] hover:text-[var(--ink)] inline-flex items-center gap-1 whitespace-nowrap shrink-0"
               >
                 Gerir em Material
                 <ArrowRight className="w-3.5 h-3.5" />
@@ -706,13 +737,14 @@ export function PlanView({ store, onOpenNewTaskModal }: PlanViewProps) {
                 Sem avaliações futuras registadas. Adicione avaliações no Material para vê-las aqui automaticamente.
               </div>
             ) : (
-              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] divide-y divide-[var(--border)]">
-                {upcomingAssessments.map((ass) => {
+              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] divide-y divide-[var(--border)] overflow-hidden">
+                {visibleAssessments.map((ass) => {
                   const disc = disciplineMap.get(ass.disciplineId);
                   const days = diffDaysFromToday(ass.date);
                   const urgent = ass.status === 'Agendada' && days >= 0 && days <= 7;
+                  const isExpanded = effectiveExpandedAssessmentId === ass.id;
                   const priorityTopics =
-                    ass.status === 'Agendada'
+                    isExpanded && ass.status === 'Agendada'
                       ? computePreExamTopicPriorities(
                           disc,
                           store.academic.assessments,
@@ -721,90 +753,134 @@ export function PlanView({ store, onOpenNewTaskModal }: PlanViewProps) {
                       : [];
 
                   return (
-                    <div key={ass.id} className="p-4 space-y-2.5">
-                      <div className="flex items-start justify-between gap-3">
+                    <div
+                      key={ass.id}
+                      className={isExpanded ? 'bg-[var(--bg)]/35' : 'bg-transparent'}
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedAssessmentId(isExpanded ? null : ass.id)
+                        }
+                        aria-expanded={isExpanded}
+                        className="w-full px-4 py-3 text-left flex items-center justify-between gap-3 hover:bg-[var(--surface-subtle)]/40 transition-colors"
+                      >
                         <div className="min-w-0">
-                          <div className="text-sm font-medium text-[var(--ink)]">
+                          <div className="text-sm font-medium text-[var(--ink)] truncate">
                             {ass.title}
                           </div>
-                          <div className="text-xs text-[var(--ink-2)] mt-0.5">
-                            {disc?.name ?? 'Disciplina'} · {ass.type} ·{' '}
+                          <div className="text-xs text-[var(--ink-3)] mt-0.5 truncate">
+                            {disc?.code ?? disc?.name ?? 'Disciplina'} · {ass.type} ·{' '}
                             <span className="font-mono-num">{ass.weight}%</span>
                           </div>
                         </div>
-                        <div className="text-right shrink-0">
-                          <div className="font-mono-num text-xs font-medium text-[var(--ink)]">
-                            {formatShortDatePt(ass.date)}
-                          </div>
-                          <div
-                            className={`text-xs mt-0.5 ${
-                              urgent ? 'text-[var(--warn)] font-medium' : 'text-[var(--ink-3)]'
-                            }`}
-                          >
-                            {formatRelativeDaysPt(ass.date)}
-                          </div>
-                        </div>
-                      </div>
 
-                      {priorityTopics.length > 0 && (
-                        <div className="pt-2 border-t border-[var(--border)] space-y-1.5">
-                          <div className="text-[11px] text-[var(--ink-3)]">Prioridade pré-prova</div>
-                          {priorityTopics.map((pt) => (
-                            <div
-                              key={pt.topic}
-                              className="flex items-center justify-between gap-2 text-xs"
-                            >
-                              <div className="min-w-0 truncate">
-                                <span className="text-[var(--ink)]">{pt.topic}</span>
-                                <span className="text-[var(--ink-3)] tabular-nums">
-                                  {' '}
-                                  · {pt.reason}
-                                </span>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  pt.firstReviewKey
-                                    ? store.navigateToReview(pt.firstReviewKey)
-                                    : store.focusDisciplineNow(ass.disciplineId)
-                                }
-                                className="text-[var(--accent)] hover:underline whitespace-nowrap shrink-0"
-                              >
-                                {pt.firstReviewKey ? 'Rever' : 'Focar'}
-                              </button>
+                        <div className="flex items-center gap-2.5 shrink-0">
+                          <div className="text-right">
+                            <div className="font-mono-num text-xs font-medium text-[var(--ink)]">
+                              {formatShortDatePt(ass.date)}
                             </div>
-                          ))}
+                            <div
+                              className={`text-[11px] mt-0.5 whitespace-nowrap ${
+                                urgent
+                                  ? 'text-[var(--warn)] font-medium'
+                                  : 'text-[var(--ink-3)]'
+                              }`}
+                            >
+                              {formatRelativeDaysPt(ass.date)}
+                            </div>
+                          </div>
+                          <ChevronDown
+                            className={`w-4 h-4 text-[var(--ink-3)] transition-transform duration-150 ${
+                              isExpanded ? 'rotate-180 text-[var(--ink-2)]' : ''
+                            }`}
+                          />
+                        </div>
+                      </button>
+
+                      {isExpanded && (
+                        <div className="px-4 pb-4 pt-1 space-y-3">
+                          {disc?.name && (
+                            <div className="text-xs text-[var(--ink-2)]">
+                              {disc.name}
+                            </div>
+                          )}
+
+                          {priorityTopics.length > 0 && (
+                            <div className="pt-2.5 border-t border-[var(--border)] space-y-1.5">
+                              <div className="text-[11px] text-[var(--ink-3)]">
+                                Prioridade pré-prova
+                              </div>
+                              {priorityTopics.map((pt) => (
+                                <div
+                                  key={pt.topic}
+                                  className="flex items-center justify-between gap-2 text-xs"
+                                >
+                                  <div className="min-w-0 truncate">
+                                    <span className="text-[var(--ink)]">{pt.topic}</span>
+                                    <span className="text-[var(--ink-3)] tabular-nums">
+                                      {' '}
+                                      · {pt.reason}
+                                    </span>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      pt.firstReviewKey
+                                        ? store.navigateToReview(pt.firstReviewKey)
+                                        : store.focusDisciplineNow(ass.disciplineId)
+                                    }
+                                    className="text-[var(--accent)] hover:underline whitespace-nowrap shrink-0"
+                                  >
+                                    {pt.firstReviewKey ? 'Rever' : 'Focar'}
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          <div className="flex items-center gap-4 pt-1 text-xs">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenNewTaskModal({
+                                  dueDate: days > 1 ? todayIso : ass.date,
+                                  disciplineId: ass.disciplineId,
+                                  assessmentId: ass.id,
+                                  title: `Preparar ${ass.title} (${disc?.code ?? ''})`,
+                                })
+                              }
+                              className="font-medium text-[var(--accent)] hover:underline inline-flex items-center gap-1"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                              Agendar estudo
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => store.navigateToCorrection(ass.id)}
+                              className="text-[var(--ink-2)] hover:text-[var(--ink)] inline-flex items-center gap-1"
+                            >
+                              {ass.status === 'Corrigida' ? 'Ver correção' : 'Abrir correção'}
+                              <ArrowRight className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
                       )}
-
-                      <div className="flex items-center gap-4 pt-1 text-xs">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onOpenNewTaskModal({
-                              dueDate: days > 1 ? todayIso : ass.date,
-                              disciplineId: ass.disciplineId,
-                              assessmentId: ass.id,
-                              title: `Preparar ${ass.title} (${disc?.code ?? ''})`,
-                            })
-                          }
-                          className="font-medium text-[var(--accent)] hover:underline inline-flex items-center gap-1"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                          Agendar estudo
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => store.navigateToCorrection(ass.id)}
-                          className="text-[var(--ink-2)] hover:text-[var(--ink)] inline-flex items-center gap-1"
-                        >
-                          {ass.status === 'Corrigida' ? 'Ver correção' : 'Abrir correção'}
-                          <ArrowRight className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
                     </div>
                   );
                 })}
+
+                {upcomingAssessments.length > DEFAULT_VISIBLE_ASSESSMENTS && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllAssessments((v) => !v)}
+                    className="w-full px-4 py-2.5 text-xs font-medium text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)]/50 transition-colors text-center"
+                  >
+                    {showAllAssessments
+                      ? `Mostrar apenas as próximas ${DEFAULT_VISIBLE_ASSESSMENTS}`
+                      : `Ver mais ${upcomingAssessments.length - DEFAULT_VISIBLE_ASSESSMENTS} avaliações do semestre`}
+                  </button>
+                )}
               </div>
             )}
           </section>

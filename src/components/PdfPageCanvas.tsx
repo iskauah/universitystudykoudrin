@@ -37,12 +37,18 @@ interface PdfPageCanvasProps {
   stylusPrefs: StylusPreferences;
   autoShape: boolean;
   annotations: PdfPageAnnotations;
-  onChangeAnnotations: (next: PdfPageAnnotations, commitHistory?: boolean) => void;
+  onChangePageAnnotations: (
+    pageIndex: number,
+    next: PdfPageAnnotations,
+    commitHistory?: boolean
+  ) => void;
   onVisible?: (pageIndex: number) => void;
-  onDrawingStateChange?: (drawing: boolean) => void;
+  onDrawingStateChange?: (drawing: boolean, pointerType?: string) => void;
+  onPageDimsChange?: (pageIndex: number, dims: { width: number; height: number }) => void;
+  pinchAbortSignal?: number;
 }
 
-function pointToSegmentDistSq(
+export function pointToSegmentDistSq(
   px: number,
   py: number,
   ax: number,
@@ -64,7 +70,7 @@ function pointToSegmentDistSq(
  * Deterministic Pencil-to-Shape detector (Goodnotes "Draw & Hold to Snap"):
  * Recognizes straight lines, ellipses, and rectangles from a held freehand pen stroke.
  */
-function recognizeHeldShape(
+export function recognizeHeldShape(
   points: InkPoint[]
 ): Omit<PdfShapeItem, 'id' | 'color' | 'strokeWidth'> | null {
   if (points.length < 6) return null;
@@ -152,7 +158,15 @@ function recognizeHeldShape(
 // Shared pen-proximity timestamp across all pages so palm rejection stays locked seamlessly while scrolling
 let globalLastPenActivityTs = 0;
 
-export function PdfPageCanvas({
+export function markGlobalPenActivity() {
+  globalLastPenActivityTs = performance.now();
+}
+
+export function isGlobalPenRecentlyActive(windowMs = 15000): boolean {
+  return performance.now() - globalLastPenActivityTs < windowMs;
+}
+
+export const PdfPageCanvas = React.memo(function PdfPageCanvas({
   pdfDoc,
   pageIndex,
   zoom,
@@ -164,10 +178,22 @@ export function PdfPageCanvas({
   stylusPrefs,
   autoShape,
   annotations,
-  onChangeAnnotations,
+  onChangePageAnnotations,
   onVisible,
   onDrawingStateChange,
+  onPageDimsChange,
+  pinchAbortSignal,
 }: PdfPageCanvasProps) {
+  const onChangeAnnotations = useCallback(
+    (next: PdfPageAnnotations, commitHistory?: boolean) => {
+      // Update ref synchronously BEFORE parent state update so rapid back-to-back strokes
+      // (dots, accents, math symbols) or coalesced eraser passes never read stale annotations.
+      annotationsRef.current = next;
+      onChangePageAnnotations(pageIndex, next, commitHistory);
+    },
+    [onChangePageAnnotations, pageIndex]
+  );
+
   const containerRef = useRef<HTMLDivElement | null>(null);
   const pdfCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const staticCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -175,11 +201,16 @@ export function PdfPageCanvas({
   const presenterRef = useRef<DelegatedInkTrailPresenter | null>(null);
 
   const [isNearViewport, setIsNearViewport] = useState<boolean>(pageIndex < 3);
-  const [pageDims, setPageDims] = useState<{ width: number; height: number }>({
+  const [aspectRatio, setAspectRatio] = useState<number>(1075 / 760);
+  // Derive CSS dimensions synchronously from zoom so pinch-zoom commits land on the exact pixel
+  const pageDims = {
     width: Math.round(760 * zoom),
-    height: Math.round(1075 * zoom),
-  });
+    height: Math.round(Math.round(760 * zoom) * aspectRatio),
+  };
 
+  const activePointerIdRef = useRef<number | null>(null);
+  const activePointerTypeRef = useRef<string | null>(null);
+  const strokeRectRef = useRef<DOMRect | null>(null);
   const activeStrokeRef = useRef<PdfStroke | null>(null);
   const predictedPointsRef = useRef<InkPoint[]>([]);
   const activeShapeRef = useRef<PdfShapeItem | null>(null);
@@ -189,11 +220,22 @@ export function PdfPageCanvas({
   const isErasingRef = useRef(false);
   const erasedAnyRef = useRef(false);
   const rafIdRef = useRef<number | null>(null);
+  const lastStaticStateRef = useRef<{
+    w: number;
+    h: number;
+    mode: StylusPreferences['strokeMode'];
+    strokeCount: number;
+    lastStrokeId: string | null;
+    shapeCount: number;
+    lastShapeId: string | null;
+  } | null>(null);
 
   const annotationsRef = useRef<PdfPageAnnotations>(annotations);
   annotationsRef.current = annotations;
   const stylusPrefsRef = useRef<StylusPreferences>(stylusPrefs);
   stylusPrefsRef.current = stylusPrefs;
+  const onDrawingStateChangeRef = useRef(onDrawingStateChange);
+  onDrawingStateChangeRef.current = onDrawingStateChange;
 
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
   const [openNoteId, setOpenNoteId] = useState<string | null>(null);
@@ -213,11 +255,20 @@ export function PdfPageCanvas({
   }, []);
 
   useEffect(() => {
+    onPageDimsChange?.(pageIndex, { width: pageDims.width, height: pageDims.height });
+  }, [pageIndex, pageDims.width, pageDims.height, onPageDimsChange]);
+
+  useEffect(() => {
     return () => {
       clearHoldTimer();
       if (rafIdRef.current !== null) {
         cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
+      }
+      if (activePointerIdRef.current !== null) {
+        activePointerIdRef.current = null;
+        activePointerTypeRef.current = null;
+        onDrawingStateChangeRef.current?.(false);
       }
     };
   }, [clearHoldTimer]);
@@ -237,7 +288,8 @@ export function PdfPageCanvas({
     };
   }, [stylusPrefs.delegatedInk, stylusPrefs.lowLatency, isNearViewport]);
 
-  // Virtualization observer: rasterize pages only when within 900px of viewport for RAM/GPU stability
+  // Bidirectional virtualization observer: rasterize within 1600px of viewport and release
+  // far-offscreen canvas GPU memory so large 50-100+ page PDFs stay fluid on integrated GPUs.
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -246,14 +298,34 @@ export function PdfPageCanvas({
         for (const entry of entries) {
           if (entry.isIntersecting) {
             setIsNearViewport(true);
+          } else if (activePointerIdRef.current === null) {
+            setIsNearViewport(false);
           }
         }
       },
-      { rootMargin: '900px 0px' }
+      { rootMargin: '1600px 0px' }
     );
     nearObserver.observe(el);
     return () => nearObserver.disconnect();
   }, []);
+
+  // Release far-offscreen canvas backing buffers to prevent GPU memory exhaustion
+  useEffect(() => {
+    if (isNearViewport || activePointerIdRef.current !== null) return;
+    lastStaticStateRef.current = null;
+    if (pdfCanvasRef.current) {
+      pdfCanvasRef.current.width = 1;
+      pdfCanvasRef.current.height = 1;
+    }
+    if (staticCanvasRef.current) {
+      staticCanvasRef.current.width = 1;
+      staticCanvasRef.current.height = 1;
+    }
+    if (liveCanvasRef.current) {
+      liveCanvasRef.current.width = 1;
+      liveCanvasRef.current.height = 1;
+    }
+  }, [isNearViewport]);
 
   // Active page indicator observer
   useEffect(() => {
@@ -284,15 +356,13 @@ export function PdfPageCanvas({
         if (cancelled) return;
 
         const baseViewport = page.getViewport({ scale: 1 });
+        const naturalRatio = baseViewport.height / Math.max(1, baseViewport.width);
+        setAspectRatio((prev) => (Math.abs(prev - naturalRatio) > 0.0005 ? naturalRatio : prev));
+
         const targetCssWidth = Math.round(760 * zoom);
         const cssScale = targetCssWidth / baseViewport.width;
-        const cssViewport = page.getViewport({ scale: cssScale });
         const dpr = Math.min(2, window.devicePixelRatio || 1);
         const renderViewport = page.getViewport({ scale: cssScale * dpr });
-
-        const cssW = Math.round(cssViewport.width);
-        const cssH = Math.round(cssViewport.height);
-        setPageDims({ width: cssW, height: cssH });
 
         const canvas = pdfCanvasRef.current;
         if (!canvas || cancelled) return;
@@ -323,9 +393,167 @@ export function PdfPageCanvas({
     };
   }, [pdfDoc, pageIndex, zoom, isNearViewport]);
 
-  // LAYER 1 (Static Cache): Committed strokes & shapes — never redrawn during active pen movement!
-  const redrawStaticInkLayer = useCallback(() => {
-    const canvas = staticCanvasRef.current;
+  // LAYER 1 (Static Cache): O(1) incremental append for pen/shape + full replay on erase/undo/zoom
+  const redrawStaticInkLayer = useCallback(
+    (forceFull = false) => {
+      const canvas = staticCanvasRef.current;
+      if (!canvas) return;
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const targetW = Math.round(pageDims.width * dpr);
+      const targetH = Math.round(pageDims.height * dpr);
+      let resized = false;
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+        resized = true;
+      }
+
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      const ann = annotationsRef.current ?? emptyPageAnnotations();
+      const mode = stylusPrefsRef.current.strokeMode;
+      const lastStroke = ann.strokes[ann.strokes.length - 1] ?? null;
+      const lastShape = ann.shapes[ann.shapes.length - 1] ?? null;
+      const prev = lastStaticStateRef.current;
+
+      // Fast path 1: Already synchronously painted on pointerup — skip O(N) redraw
+      if (
+        !forceFull &&
+        !resized &&
+        prev &&
+        prev.w === pageDims.width &&
+        prev.h === pageDims.height &&
+        prev.mode === mode &&
+        prev.strokeCount === ann.strokes.length &&
+        prev.lastStrokeId === (lastStroke?.id ?? null) &&
+        prev.shapeCount === ann.shapes.length &&
+        prev.lastShapeId === (lastShape?.id ?? null)
+      ) {
+        return;
+      }
+
+      // Fast path 2: Single newly appended pen stroke (O(1) append)
+      if (
+        !forceFull &&
+        !resized &&
+        prev &&
+        prev.w === pageDims.width &&
+        prev.h === pageDims.height &&
+        prev.mode === mode &&
+        prev.shapeCount === ann.shapes.length &&
+        prev.lastShapeId === (lastShape?.id ?? null) &&
+        ann.strokes.length === prev.strokeCount + 1 &&
+        lastStroke &&
+        lastStroke.tool === 'pen' &&
+        (prev.strokeCount === 0 || ann.strokes[prev.strokeCount - 1]?.id === prev.lastStrokeId)
+      ) {
+        drawStrokeOnCtx(ctx, lastStroke, pageDims.width, pageDims.height, mode);
+        lastStaticStateRef.current = {
+          w: pageDims.width,
+          h: pageDims.height,
+          mode,
+          strokeCount: ann.strokes.length,
+          lastStrokeId: lastStroke.id,
+          shapeCount: ann.shapes.length,
+          lastShapeId: lastShape?.id ?? null,
+        };
+        return;
+      }
+
+      // Full replay (on zoom, undo, erase, highlighter layer ordering, or strokeMode change)
+      ctx.clearRect(0, 0, pageDims.width, pageDims.height);
+      for (const s of ann.strokes) {
+        if (s.tool === 'highlighter') {
+          drawStrokeOnCtx(ctx, s, pageDims.width, pageDims.height, mode);
+        }
+      }
+      for (const s of ann.strokes) {
+        if (s.tool === 'pen') {
+          drawStrokeOnCtx(ctx, s, pageDims.width, pageDims.height, mode);
+        }
+      }
+      for (const sh of ann.shapes) {
+        drawShapeOnCtx(ctx, sh, pageDims.width, pageDims.height);
+      }
+
+      lastStaticStateRef.current = {
+        w: pageDims.width,
+        h: pageDims.height,
+        mode,
+        strokeCount: ann.strokes.length,
+        lastStrokeId: lastStroke?.id ?? null,
+        shapeCount: ann.shapes.length,
+        lastShapeId: lastShape?.id ?? null,
+      };
+    },
+    [pageDims.width, pageDims.height]
+  );
+
+  // Synchronous zero-flicker paint onto static canvas BEFORE clearing live canvas on pointerup
+  const paintCommittedStrokeImmediately = useCallback(
+    (stroke: PdfStroke) => {
+      if (stroke.tool !== 'pen') return;
+      const canvas = staticCanvasRef.current;
+      if (!canvas) return;
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const targetW = Math.round(pageDims.width * dpr);
+      const targetH = Math.round(pageDims.height * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      drawStrokeOnCtx(
+        ctx,
+        stroke,
+        pageDims.width,
+        pageDims.height,
+        stylusPrefsRef.current.strokeMode
+      );
+      if (lastStaticStateRef.current) {
+        lastStaticStateRef.current = {
+          ...lastStaticStateRef.current,
+          strokeCount: lastStaticStateRef.current.strokeCount + 1,
+          lastStrokeId: stroke.id,
+        };
+      }
+    },
+    [pageDims.width, pageDims.height]
+  );
+
+  const paintCommittedShapeImmediately = useCallback(
+    (shape: PdfShapeItem) => {
+      const canvas = staticCanvasRef.current;
+      if (!canvas) return;
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const targetW = Math.round(pageDims.width * dpr);
+      const targetH = Math.round(pageDims.height * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      drawShapeOnCtx(ctx, shape, pageDims.width, pageDims.height);
+      if (lastStaticStateRef.current) {
+        lastStaticStateRef.current = {
+          ...lastStaticStateRef.current,
+          shapeCount: lastStaticStateRef.current.shapeCount + 1,
+          lastShapeId: shape.id,
+        };
+      }
+    },
+    [pageDims.width, pageDims.height]
+  );
+
+  useEffect(() => {
+    if (!isNearViewport) return;
+    redrawStaticInkLayer(false);
+  }, [annotations, stylusPrefs.strokeMode, isNearViewport, redrawStaticInkLayer]);
+
+  // Pre-size live ink canvas when near viewport so first pen touch never allocates GPU buffers mid-stroke
+  useEffect(() => {
+    if (!isNearViewport || activePointerIdRef.current !== null) return;
+    const canvas = liveCanvasRef.current;
     if (!canvas) return;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const targetW = Math.round(pageDims.width * dpr);
@@ -334,34 +562,7 @@ export function PdfPageCanvas({
       canvas.width = targetW;
       canvas.height = targetH;
     }
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, pageDims.width, pageDims.height);
-
-    const ann = annotationsRef.current ?? emptyPageAnnotations();
-    const mode = stylusPrefsRef.current.strokeMode;
-
-    // Highlighters below pen ink
-    for (const s of ann.strokes) {
-      if (s.tool === 'highlighter') {
-        drawStrokeOnCtx(ctx, s, pageDims.width, pageDims.height, mode);
-      }
-    }
-    for (const s of ann.strokes) {
-      if (s.tool === 'pen') {
-        drawStrokeOnCtx(ctx, s, pageDims.width, pageDims.height, mode);
-      }
-    }
-    for (const sh of ann.shapes) {
-      drawShapeOnCtx(ctx, sh, pageDims.width, pageDims.height);
-    }
-  }, [pageDims.width, pageDims.height]);
-
-  useEffect(() => {
-    redrawStaticInkLayer();
-  }, [annotations, stylusPrefs.strokeMode, redrawStaticInkLayer]);
+  }, [isNearViewport, pageDims.width, pageDims.height, stylusPrefs.lowLatency]);
 
   // LAYER 2 (Live Active): O(1) active stroke + predicted tip + live snapped shape with desynchronized ctx
   const redrawLiveInkLayer = useCallback(() => {
@@ -420,16 +621,46 @@ export function PdfPageCanvas({
     });
   }, [redrawLiveInkLayer]);
 
+  // Discard accidental 1-finger touch stroke when a 2-finger pinch begins in Tela Limpa
+  useEffect(() => {
+    if (!pinchAbortSignal) return;
+    if (activePointerTypeRef.current === 'touch' && activePointerIdRef.current !== null) {
+      const ptrId = activePointerIdRef.current;
+      activePointerIdRef.current = null;
+      activePointerTypeRef.current = null;
+      strokeRectRef.current = null;
+      try {
+        if (liveCanvasRef.current?.hasPointerCapture(ptrId)) {
+          liveCanvasRef.current.releasePointerCapture(ptrId);
+        }
+      } catch {
+        // Safe cleanup
+      }
+      clearHoldTimer();
+      snappedFromHoldRef.current = false;
+      predictedPointsRef.current = [];
+      activeStrokeRef.current = null;
+      activeShapeRef.current = null;
+      isErasingRef.current = false;
+      erasedAnyRef.current = false;
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      redrawLiveInkLayer();
+      onDrawingStateChange?.(false, 'touch');
+    }
+  }, [pinchAbortSignal, clearHoldTimer, redrawLiveInkLayer, onDrawingStateChange]);
+
   const shouldRejectTouch = (pointerType: string): boolean => {
     if (pointerType !== 'touch') return false;
     const mode = stylusPrefsRef.current.palmRejection;
     if (mode === 'stylus-only') return true;
-    if (mode === 'auto' && performance.now() - globalLastPenActivityTs < 15000) return true;
+    if (mode === 'auto' && isGlobalPenRecentlyActive(15000)) return true;
     return false;
   };
 
-  const getPoint = (e: PointerEvent | React.PointerEvent): InkPoint => {
-    const rect = liveCanvasRef.current!.getBoundingClientRect();
+  const getPointWithRect = (e: PointerEvent | React.PointerEvent, rect: DOMRect): InkPoint => {
     return getCalibratedNormalizedPoint(e, rect, stylusPrefsRef.current);
   };
 
@@ -447,37 +678,50 @@ export function PdfPageCanvas({
     }
   };
 
-  const eraseAtPoint = (pt: InkPoint) => {
+  // Batched coalesced eraser: processes all points in a single state update (zero ghost reappearances)
+  const eraseAtPoints = (pts: InkPoint[]) => {
+    if (pts.length === 0) return;
     const ann = annotationsRef.current;
     const hitRadius = 0.018;
     const hitSq = hitRadius * hitRadius;
+    const noteHitRadius = 0.03;
 
     const remainingStrokes = ann.strokes.filter((s) => {
-      if (s.points.length === 1) {
-        const dx = pt.x - s.points[0].x;
-        const dy = pt.y - s.points[0].y;
-        return dx * dx + dy * dy > hitSq;
-      }
-      for (let i = 1; i < s.points.length; i++) {
-        const a = s.points[i - 1];
-        const b = s.points[i];
-        if (pointToSegmentDistSq(pt.x, pt.y, a.x, a.y, b.x, b.y) <= hitSq) {
-          return false;
+      for (const pt of pts) {
+        if (s.points.length === 1) {
+          const dx = pt.x - s.points[0].x;
+          const dy = pt.y - s.points[0].y;
+          if (dx * dx + dy * dy <= hitSq) return false;
+        } else {
+          for (let i = 1; i < s.points.length; i++) {
+            const a = s.points[i - 1];
+            const b = s.points[i];
+            if (pointToSegmentDistSq(pt.x, pt.y, a.x, a.y, b.x, b.y) <= hitSq) {
+              return false;
+            }
+          }
         }
       }
       return true;
     });
 
     const remainingShapes = ann.shapes.filter((sh) => {
-      if (sh.kind === 'line' || sh.kind === 'arrow') {
-        return pointToSegmentDistSq(pt.x, pt.y, sh.x1, sh.y1, sh.x2, sh.y2) > hitSq;
+      for (const pt of pts) {
+        if (sh.kind === 'line' || sh.kind === 'arrow') {
+          if (pointToSegmentDistSq(pt.x, pt.y, sh.x1, sh.y1, sh.x2, sh.y2) <= hitSq) {
+            return false;
+          }
+        } else {
+          const minX = Math.min(sh.x1, sh.x2) - hitRadius;
+          const maxX = Math.max(sh.x1, sh.x2) + hitRadius;
+          const minY = Math.min(sh.y1, sh.y2) - hitRadius;
+          const maxY = Math.max(sh.y1, sh.y2) + hitRadius;
+          if (pt.x >= minX && pt.x <= maxX && pt.y >= minY && pt.y <= maxY) {
+            return false;
+          }
+        }
       }
-      const minX = Math.min(sh.x1, sh.x2) - hitRadius;
-      const maxX = Math.max(sh.x1, sh.x2) + hitRadius;
-      const minY = Math.min(sh.y1, sh.y2) - hitRadius;
-      const maxY = Math.max(sh.y1, sh.y2) + hitRadius;
-      const inside = pt.x >= minX && pt.x <= maxX && pt.y >= minY && pt.y <= maxY;
-      return !inside;
+      return true;
     });
 
     const remainingTexts = ann.texts.filter((tb) => {
@@ -485,17 +729,21 @@ export function PdfPageCanvas({
       const maxChars = Math.max(...lines.map((l) => l.length), 4);
       const estW = Math.min(0.46, Math.max(0.075, (maxChars * tb.fontSize * 0.56) / 800));
       const estH = Math.max(0.032, (lines.length * tb.fontSize * 1.45) / 1100);
-      const inside =
-        pt.x >= tb.x - hitRadius &&
-        pt.x <= tb.x + estW + hitRadius &&
-        pt.y >= tb.y - hitRadius &&
-        pt.y <= tb.y + estH + hitRadius;
-      return !inside;
+      for (const pt of pts) {
+        if (
+          pt.x >= tb.x - hitRadius &&
+          pt.x <= tb.x + estW + hitRadius &&
+          pt.y >= tb.y - hitRadius &&
+          pt.y <= tb.y + estH + hitRadius
+        ) {
+          return false;
+        }
+      }
+      return true;
     });
 
-    const noteHitRadius = 0.03;
-    const remainingNotes = ann.notes.filter(
-      (n) => Math.hypot(pt.x - n.x, pt.y - n.y) > noteHitRadius
+    const remainingNotes = ann.notes.filter((n) =>
+      pts.every((pt) => Math.hypot(pt.x - n.x, pt.y - n.y) > noteHitRadius)
     );
 
     if (
@@ -518,9 +766,90 @@ export function PdfPageCanvas({
     }
   };
 
+  const commitAndResetActiveDrawing = useCallback(() => {
+    const prevType = activePointerTypeRef.current ?? undefined;
+    activePointerIdRef.current = null;
+    activePointerTypeRef.current = null;
+    strokeRectRef.current = null;
+    clearHoldTimer();
+    snappedFromHoldRef.current = false;
+    predictedPointsRef.current = [];
+
+    if (rafIdRef.current !== null) {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+
+    onDrawingStateChange?.(false, prevType);
+
+    if (isErasingRef.current) {
+      isErasingRef.current = false;
+      if (erasedAnyRef.current) {
+        onChangeAnnotations(annotationsRef.current, true);
+        erasedAnyRef.current = false;
+      }
+      return;
+    }
+
+    if (activeStrokeRef.current) {
+      const committed = activeStrokeRef.current;
+      activeStrokeRef.current = null;
+      const nextAnn: PdfPageAnnotations = {
+        ...annotationsRef.current,
+        strokes: [...annotationsRef.current.strokes, committed],
+      };
+      // Paint synchronously onto static canvas BEFORE clearing live canvas -> zero 1-frame blink
+      if (committed.tool === 'pen') {
+        paintCommittedStrokeImmediately(committed);
+      } else {
+        annotationsRef.current = nextAnn;
+        redrawStaticInkLayer(true);
+      }
+      redrawLiveInkLayer();
+      onChangeAnnotations(nextAnn, true);
+      return;
+    }
+
+    if (activeShapeRef.current) {
+      const committed = activeShapeRef.current;
+      activeShapeRef.current = null;
+      const dist = Math.hypot(committed.x2 - committed.x1, committed.y2 - committed.y1);
+      if (dist > 0.005) {
+        const nextAnn: PdfPageAnnotations = {
+          ...annotationsRef.current,
+          shapes: [...annotationsRef.current.shapes, committed],
+        };
+        paintCommittedShapeImmediately(committed);
+        redrawLiveInkLayer();
+        onChangeAnnotations(nextAnn, true);
+      } else {
+        redrawLiveInkLayer();
+      }
+    }
+  }, [
+    clearHoldTimer,
+    onDrawingStateChange,
+    onChangeAnnotations,
+    paintCommittedStrokeImmediately,
+    paintCommittedShapeImmediately,
+    redrawStaticInkLayer,
+    redrawLiveInkLayer,
+  ]);
+
+  // Recover gracefully if window loses focus or tablet sleeps mid-stroke
+  useEffect(() => {
+    const handleBlur = () => {
+      if (activePointerIdRef.current !== null) {
+        commitAndResetActiveDrawing();
+      }
+    };
+    window.addEventListener('blur', handleBlur);
+    return () => window.removeEventListener('blur', handleBlur);
+  }, [commitAndResetActiveDrawing]);
+
   const handlePointerEnter = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.pointerType === 'pen') {
-      globalLastPenActivityTs = performance.now();
+      markGlobalPenActivity();
     }
   };
 
@@ -528,12 +857,22 @@ export function PdfPageCanvas({
     if (e.button !== 0 && e.button !== 5 && e.pointerType === 'mouse') return;
 
     if (e.pointerType === 'pen') {
-      globalLastPenActivityTs = performance.now();
+      markGlobalPenActivity();
     }
 
     // Palm rejection (auto on pen proximity, or always in stylus-only mode)
+    // Do NOT preventDefault or capture so parent scroll/pinch controller handles touch smoothly.
     if (shouldRejectTouch(e.pointerType)) {
       return;
+    }
+
+    // If a new physical pen touches down while an older pointer was stuck, flush cleanly
+    if (activePointerIdRef.current !== null && activePointerIdRef.current !== e.pointerId) {
+      if (e.pointerType === 'pen') {
+        commitAndResetActiveDrawing();
+      } else {
+        return;
+      }
     }
 
     // ASUS Pen / MPP side or tail eraser button temporarily engages unified eraser
@@ -546,7 +885,8 @@ export function PdfPageCanvas({
     }
 
     e.preventDefault();
-    const pt = getPoint(e);
+    const rect = liveCanvasRef.current!.getBoundingClientRect();
+    const pt = getPointWithRect(e, rect);
 
     if (tool === 'text' && !penBarrelErase) {
       const newText: PdfTextBox = {
@@ -588,13 +928,20 @@ export function PdfPageCanvas({
       return;
     }
 
-    e.currentTarget.setPointerCapture(e.pointerId);
-    onDrawingStateChange?.(true);
+    activePointerIdRef.current = e.pointerId;
+    activePointerTypeRef.current = e.pointerType;
+    strokeRectRef.current = rect;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Safe fallback if browser declines pointer capture
+    }
+    onDrawingStateChange?.(true, e.pointerType);
 
     if (tool === 'eraser' || penBarrelErase) {
       isErasingRef.current = true;
       erasedAnyRef.current = false;
-      eraseAtPoint(pt);
+      eraseAtPoints([pt]);
       return;
     }
 
@@ -634,16 +981,24 @@ export function PdfPageCanvas({
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.pointerType === 'pen') {
-      globalLastPenActivityTs = performance.now();
+      markGlobalPenActivity();
     }
-    if (shouldRejectTouch(e.pointerType)) return;
+    if (activePointerIdRef.current === null || e.pointerId !== activePointerIdRef.current) {
+      return;
+    }
+    // Recover instantaneously if Windows Ink dropped pointerup (pen hovering with buttons === 0)
+    if (e.buttons === 0 && (e.pointerType === 'pen' || e.pointerType === 'mouse')) {
+      finishActiveDrawing(e);
+      return;
+    }
+
+    // Use cached rect (zero forced layout thrash across 240Hz coalesced + predicted events)
+    const rect = strokeRectRef.current ?? liveCanvasRef.current!.getBoundingClientRect();
 
     if (isErasingRef.current) {
       e.preventDefault();
       const coalesced = e.nativeEvent.getCoalescedEvents?.() ?? [e.nativeEvent];
-      for (const ce of coalesced) {
-        eraseAtPoint(getPoint(ce));
-      }
+      eraseAtPoints(coalesced.map((ce) => getPointWithRect(ce, rect)));
       return;
     }
 
@@ -655,7 +1010,7 @@ export function PdfPageCanvas({
       const smoothing = stylusPrefsRef.current.smoothing;
 
       for (const ce of coalesced) {
-        const rawPt = getPoint(ce);
+        const rawPt = getPointWithRect(ce, rect);
         const last = pts[pts.length - 1];
         const filtered = smoothInkPoint(last, rawPt, smoothing);
         latestPt = filtered;
@@ -671,7 +1026,7 @@ export function PdfPageCanvas({
         typeof e.nativeEvent.getPredictedEvents === 'function'
       ) {
         const predicted = e.nativeEvent.getPredictedEvents();
-        predictedPointsRef.current = predicted.slice(0, 2).map((pe) => getPoint(pe));
+        predictedPointsRef.current = predicted.slice(0, 2).map((pe) => getPointWithRect(pe, rect));
       } else {
         predictedPointsRef.current = [];
       }
@@ -718,7 +1073,7 @@ export function PdfPageCanvas({
       if (snappedFromHoldRef.current && activeShapeRef.current.kind !== 'line') {
         return;
       }
-      const pt = getPoint(e);
+      const pt = getPointWithRect(e, rect);
       activeShapeRef.current = {
         ...activeShapeRef.current,
         x2: pt.x,
@@ -729,60 +1084,47 @@ export function PdfPageCanvas({
   };
 
   const finishActiveDrawing = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    clearHoldTimer();
-    snappedFromHoldRef.current = false;
-    predictedPointsRef.current = [];
-
-    if (rafIdRef.current !== null) {
-      cancelAnimationFrame(rafIdRef.current);
-      rafIdRef.current = null;
-    }
-
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    }
-
-    onDrawingStateChange?.(false);
-
-    if (isErasingRef.current) {
-      isErasingRef.current = false;
-      if (erasedAnyRef.current) {
-        onChangeAnnotations(annotationsRef.current, true);
-        erasedAnyRef.current = false;
-      }
+    // CRITICAL: Ignore pointerup/cancel from palm or secondary fingers so active pen strokes never break!
+    if (activePointerIdRef.current === null || e.pointerId !== activePointerIdRef.current) {
       return;
     }
-
-    if (activeStrokeRef.current) {
-      const committed = activeStrokeRef.current;
-      activeStrokeRef.current = null;
-      redrawLiveInkLayer();
-      onChangeAnnotations(
-        {
-          ...annotationsRef.current,
-          strokes: [...annotationsRef.current.strokes, committed],
-        },
-        true
-      );
-      return;
-    }
-
-    if (activeShapeRef.current) {
-      const committed = activeShapeRef.current;
-      activeShapeRef.current = null;
-      redrawLiveInkLayer();
-      const dist = Math.hypot(committed.x2 - committed.x1, committed.y2 - committed.y1);
-      if (dist > 0.005) {
-        onChangeAnnotations(
-          {
-            ...annotationsRef.current,
-            shapes: [...annotationsRef.current.shapes, committed],
-          },
-          true
-        );
+    const pointerId = e.pointerId;
+    // Append exact lift point on pointerup so smoothing never clips tiny accents, dots, or commas
+    if (e.type === 'pointerup' && activeStrokeRef.current) {
+      const rect = strokeRectRef.current ?? liveCanvasRef.current!.getBoundingClientRect();
+      const endPt = getPointWithRect(e, rect);
+      const pts = activeStrokeRef.current.points;
+      const last = pts[pts.length - 1];
+      if (last && (endPt.x - last.x) ** 2 + (endPt.y - last.y) ** 2 > 0.00000025) {
+        pts.push(endPt);
       }
     }
+    // Clear pointerId BEFORE releasing pointer capture to make re-entrant lostpointercapture a no-op
+    activePointerIdRef.current = null;
+    try {
+      if (e.currentTarget.hasPointerCapture(pointerId)) {
+        e.currentTarget.releasePointerCapture(pointerId);
+      }
+    } catch {
+      // Safe cleanup
+    }
+    commitAndResetActiveDrawing();
   };
+
+  // Release dragged text/note cleanly even if pointer lifts outside the page container
+  useEffect(() => {
+    if (!draggingItem) return;
+    const stopDrag = () => {
+      setDraggingItem(null);
+      onChangeAnnotations(annotationsRef.current, true);
+    };
+    window.addEventListener('pointerup', stopDrag);
+    window.addEventListener('pointercancel', stopDrag);
+    return () => {
+      window.removeEventListener('pointerup', stopDrag);
+      window.removeEventListener('pointercancel', stopDrag);
+    };
+  }, [draggingItem, onChangeAnnotations]);
 
   // Dragging text boxes or sticky notes in Select mode
   const handleContainerPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -830,7 +1172,6 @@ export function PdfPageCanvas({
   const scaleFactor = pageDims.width / 800;
   const isDrawingTool =
     tool === 'pen' || tool === 'highlighter' || tool === 'shape' || tool === 'eraser';
-  const allowTouchScroll = stylusPrefs.palmRejection !== 'off';
 
   const cursorClass =
     tool === 'pen' || tool === 'highlighter' || tool === 'shape'
@@ -849,7 +1190,7 @@ export function PdfPageCanvas({
       ref={containerRef}
       onPointerMove={handleContainerPointerMove}
       onPointerUp={handleContainerPointerUp}
-      className="relative mx-auto bg-white shadow-sm border border-[var(--border)] select-none"
+      className="relative shrink-0 bg-white shadow-sm border border-[var(--border)] select-none"
       style={{ width: pageDims.width, height: pageDims.height }}
     >
       {/* Underlying crisp PDF page (virtualized near viewport) */}
@@ -865,6 +1206,7 @@ export function PdfPageCanvas({
       />
 
       {/* Layer 2: Low-latency active stylus canvas (desynchronized + Delegated Ink Trail) */}
+      {/* touch-action: none guarantees Windows Ink / Chromium never cancels pen strokes mid-draw */}
       <canvas
         key={stylusPrefs.lowLatency ? 'ink-low' : 'ink-std'}
         ref={liveCanvasRef}
@@ -873,10 +1215,13 @@ export function PdfPageCanvas({
         onPointerMove={handlePointerMove}
         onPointerUp={finishActiveDrawing}
         onPointerCancel={finishActiveDrawing}
+        onLostPointerCapture={finishActiveDrawing}
+        onContextMenu={(e) => e.preventDefault()}
+        onDragStart={(e) => e.preventDefault()}
+        draggable={false}
         className={`absolute inset-0 w-full h-full ${cursorClass}`}
         style={{
-          touchAction:
-            isDrawingTool && !allowTouchScroll ? 'none' : 'pan-x pan-y pinch-zoom',
+          touchAction: isDrawingTool ? 'none' : 'pan-x pan-y',
         }}
       />
 
@@ -1113,4 +1458,5 @@ export function PdfPageCanvas({
       </div>
     </div>
   );
-}
+});
+

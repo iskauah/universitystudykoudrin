@@ -676,21 +676,23 @@ export function SettingsView({ store }: SettingsViewProps) {
 
           <div className="p-4 flex flex-wrap items-center justify-between gap-3">
             <div>
-              <div className="text-sm font-medium text-[var(--ink)]">Dados de exemplo</div>
+              <div className="text-sm font-medium text-[var(--ink)]">
+                Dados do 1.º semestre (ESGT 2026/27)
+              </div>
               <div className="text-xs text-[var(--ink-3)]">
-                Repor disciplinas, avaliações e sessões de demonstração.
+                Repõe as 6 UCs, 14 avaliações, revisões espaçadas e tarefas do seu vault.
               </div>
             </div>
             <button
               type="button"
               onClick={() => {
-                store.restoreDemoData();
-                showStatus('Dados de exemplo repostos.');
+                store.restoreStudentVaultData();
+                showStatus('Dados do 1.º semestre (ESGT 2026/27) carregados.');
               }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border)] text-xs font-medium text-[var(--ink-2)] hover:text-[var(--ink)] hover:border-[var(--border-strong)] whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border)] text-xs font-medium text-[var(--ink)] hover:border-[var(--border-strong)] whitespace-nowrap"
             >
               <RotateCcw className="w-3.5 h-3.5" />
-              Repor exemplo
+              Repor semestre
             </button>
           </div>
 

@@ -81,6 +81,13 @@ export function ReviewView({
   const [errNote, setErrNote] = useState('');
   const [errApproach, setErrApproach] = useState('');
 
+  useEffect(() => {
+    if (!openNewError) return;
+    if (!errDiscId || !store.academic.disciplines.some((d) => d.id === errDiscId)) {
+      setErrDiscId(store.academic.disciplines[0]?.id ?? '');
+    }
+  }, [openNewError, errDiscId, store.academic.disciplines]);
+
   const filteredItems = useMemo(() => {
     const base = store.reviewItems.filter((item) => {
       if (disciplineFilter !== 'all' && item.disciplineId !== disciplineFilter) return false;
@@ -623,105 +630,132 @@ export function ReviewView({
         title="Registar erro de estudo"
         subtitle="Para erros encontrados em fichas ou exercícios fora de uma avaliação formal."
       >
-        <form onSubmit={handleCreateStandaloneError} className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <label className="block">
-              <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">
-                Disciplina
-              </span>
-              <select
-                value={errDiscId}
-                onChange={(e) => setErrDiscId(e.target.value)}
-                className="w-full text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
+        {store.academic.disciplines.length === 0 ? (
+          <div className="space-y-4">
+            <p className="text-sm text-[var(--ink-2)]">
+              Crie primeiro uma disciplina no Material para registar e rever erros por matéria.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={onCloseNewError}
+                className="px-4 py-2 text-sm text-[var(--ink-2)] hover:text-[var(--ink)]"
               >
-                {store.academic.disciplines.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="block">
-              <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">
-                Tipo de erro
-              </span>
-              <select
-                value={errCategory}
-                onChange={(e) => setErrCategory(e.target.value as ErrorCategory)}
-                className="w-full text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
+                Fechar
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onCloseNewError();
+                  store.setActiveSection('material');
+                }}
+                className="px-4 py-2 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-sm font-medium hover:bg-[var(--accent-hover)]"
               >
-                {ERROR_CATEGORIES.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
-                  </option>
-                ))}
-              </select>
-            </label>
+                Ir para Material
+              </button>
+            </div>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        ) : (
+          <form onSubmit={handleCreateStandaloneError} className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="block">
+                <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">
+                  Disciplina
+                </span>
+                <select
+                  value={errDiscId}
+                  onChange={(e) => setErrDiscId(e.target.value)}
+                  className="w-full text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
+                >
+                  {store.academic.disciplines.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="block">
+                <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">
+                  Tipo de erro
+                </span>
+                <select
+                  value={errCategory}
+                  onChange={(e) => setErrCategory(e.target.value as ErrorCategory)}
+                  className="w-full text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
+                >
+                  {ERROR_CATEGORIES.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="block">
+                <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">Tópico</span>
+                <input
+                  type="text"
+                  required
+                  value={errTopic}
+                  onChange={(e) => setErrTopic(e.target.value)}
+                  placeholder="Ex: Programação Dinâmica"
+                  className="w-full text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
+                />
+              </label>
+              <label className="block">
+                <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">Origem</span>
+                <input
+                  type="text"
+                  value={errSource}
+                  onChange={(e) => setErrSource(e.target.value)}
+                  placeholder="Ex: Ficha 6 · Ex. 4"
+                  className="w-full text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
+                />
+              </label>
+            </div>
             <label className="block">
-              <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">Tópico</span>
-              <input
-                type="text"
+              <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">
+                O que falhou
+              </span>
+              <textarea
+                rows={2}
                 required
-                value={errTopic}
-                onChange={(e) => setErrTopic(e.target.value)}
-                placeholder="Ex: Programação Dinâmica"
+                value={errNote}
+                onChange={(e) => setErrNote(e.target.value)}
+                placeholder="Descreva o erro..."
                 className="w-full text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
               />
             </label>
             <label className="block">
-              <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">Origem</span>
-              <input
-                type="text"
-                value={errSource}
-                onChange={(e) => setErrSource(e.target.value)}
-                placeholder="Ex: Ficha 6 · Ex. 4"
+              <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">
+                Resolução correta
+              </span>
+              <textarea
+                rows={2}
+                value={errApproach}
+                onChange={(e) => setErrApproach(e.target.value)}
+                placeholder="Como evitar este erro da próxima vez?"
                 className="w-full text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
               />
             </label>
-          </div>
-          <label className="block">
-            <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">
-              O que falhou
-            </span>
-            <textarea
-              rows={2}
-              required
-              value={errNote}
-              onChange={(e) => setErrNote(e.target.value)}
-              placeholder="Descreva o erro..."
-              className="w-full text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
-            />
-          </label>
-          <label className="block">
-            <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">
-              Resolução correta
-            </span>
-            <textarea
-              rows={2}
-              value={errApproach}
-              onChange={(e) => setErrApproach(e.target.value)}
-              placeholder="Como evitar este erro da próxima vez?"
-              className="w-full text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
-            />
-          </label>
-          <div className="flex justify-end gap-2 pt-2">
-            <button
-              type="button"
-              onClick={onCloseNewError}
-              className="px-4 py-2 text-sm text-[var(--ink-2)] hover:text-[var(--ink)]"
-            >
-              Cancelar
-            </button>
-            <button
-              type="submit"
-              className="px-4 py-2 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-sm font-medium hover:bg-[var(--accent-hover)]"
-            >
-              Guardar na Revisão
-            </button>
-          </div>
-        </form>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={onCloseNewError}
+                className="px-4 py-2 text-sm text-[var(--ink-2)] hover:text-[var(--ink)]"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-sm font-medium hover:bg-[var(--accent-hover)]"
+              >
+                Guardar na Revisão
+              </button>
+            </div>
+          </form>
+        )}
       </Modal>
     </div>
   );

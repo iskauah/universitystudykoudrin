@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Menu, Plus } from 'lucide-react';
 import { useCadernoStore } from './store/useCadernoStore';
+import { useAmbientMixer } from './store/useAmbientMixer';
 import { getTodayIso } from './store/helpers';
 import { SectionId } from './store/types';
 import { Sidebar } from './components/Sidebar';
@@ -29,6 +30,7 @@ const SECTION_TITLES: Record<SectionId, string> = {
 
 export function App() {
   const store = useCadernoStore();
+  const ambient = useAmbientMixer(store.timer.isRunning);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   // Focused modal / inline triggers for the single primary top-bar CTA per surface
@@ -94,13 +96,23 @@ export function App() {
         };
       case 'sonho':
         return {
-          label: editingDream ? 'Fechar edição' : 'Editar objetivo',
+          label: editingDream
+            ? 'Fechar edição'
+            : store.academic.dream.title.trim()
+            ? 'Editar objetivo'
+            : 'Definir objetivo',
           onClick: () => setEditingDream((v) => !v),
         };
       case 'configuracoes':
         return null;
     }
-  }, [store.activeSection, store.exportAcademicJson, todayIso, editingDream]);
+  }, [
+    store.activeSection,
+    store.exportAcademicJson,
+    store.academic.dream.title,
+    todayIso,
+    editingDream,
+  ]);
 
   const activeTimerClock = useMemo(() => {
     const secs =
@@ -127,6 +139,7 @@ export function App() {
         pendingReviewCount={pendingReviewCount}
         todayPendingCount={todayPendingCount}
         timer={store.timer}
+        ambient={ambient}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
@@ -233,7 +246,10 @@ export function App() {
           {store.activeSection === 'hoje' && (
             <TodayView
               store={store}
-              onOpenNewTaskModal={() => openTaskModal({ dueDate: todayIso, inToday: true })}
+              ambient={ambient}
+              onOpenNewTaskModal={(preset) =>
+                openTaskModal({ dueDate: todayIso, inToday: true, ...preset })
+              }
             />
           )}
 

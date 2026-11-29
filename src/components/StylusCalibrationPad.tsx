@@ -30,6 +30,8 @@ export function StylusCalibrationPad({ prefs, onResetPrefs }: StylusCalibrationP
   const presenterRef = useRef<DelegatedInkTrailPresenter | null>(null);
 
   const strokesRef = useRef<PdfStroke[]>([]);
+  const activePointerIdRef = useRef<number | null>(null);
+  const strokeRectRef = useRef<DOMRect | null>(null);
   const activeStrokeRef = useRef<PdfStroke | null>(null);
   const predictedRef = useRef<InkPoint[]>([]);
   const erasingRef = useRef(false);
@@ -173,6 +175,20 @@ export function StylusCalibrationPad({ prefs, onResetPrefs }: StylusCalibrationP
     redrawStatic();
   }, [redrawStatic, prefs.strokeMode]);
 
+  // Pre-allocate live canvas surface before first pen touch
+  useEffect(() => {
+    if (activePointerIdRef.current !== null) return;
+    const canvas = liveCanvasRef.current;
+    if (!canvas) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const tw = Math.round(dims.width * dpr);
+    const th = Math.round(dims.height * dpr);
+    if (canvas.width !== tw || canvas.height !== th) {
+      canvas.width = tw;
+      canvas.height = th;
+    }
+  }, [dims.width, dims.height, prefs.lowLatency]);
+
   useEffect(() => {
     return () => {
       if (rafIdRef.current !== null) cancelAnimationFrame(rafIdRef.current);
@@ -213,15 +229,61 @@ export function StylusCalibrationPad({ prefs, onResetPrefs }: StylusCalibrationP
     }
   };
 
+  const commitActivePadStroke = useCallback(() => {
+    activePointerIdRef.current = null;
+    strokeRectRef.current = null;
+    if (erasingRef.current) {
+      erasingRef.current = false;
+      return;
+    }
+    const active = activeStrokeRef.current;
+    if (!active) return;
+
+    strokesRef.current = [...strokesRef.current, active];
+    activeStrokeRef.current = null;
+    predictedRef.current = [];
+    setStrokeCount(strokesRef.current.length);
+
+    if (rafIdRef.current !== null) {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    redrawStatic();
+    redrawLive();
+  }, [redrawStatic, redrawLive]);
+
+  useEffect(() => {
+    const handleBlur = () => {
+      if (activePointerIdRef.current !== null) {
+        commitActivePadStroke();
+      }
+    };
+    window.addEventListener('blur', handleBlur);
+    return () => window.removeEventListener('blur', handleBlur);
+  }, [commitActivePadStroke]);
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button !== 0 && e.button !== 5 && e.pointerType === 'mouse') return;
     if (e.pointerType === 'pen') lastPenTsRef.current = performance.now();
     if (shouldRejectTouch(e.pointerType)) return;
+    if (activePointerIdRef.current !== null && activePointerIdRef.current !== e.pointerId) {
+      if (e.pointerType === 'pen') {
+        commitActivePadStroke();
+      } else {
+        return;
+      }
+    }
 
     e.preventDefault();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    activePointerIdRef.current = e.pointerId;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Safe fallback
+    }
 
     const rect = e.currentTarget.getBoundingClientRect();
+    strokeRectRef.current = rect;
     const rawPt = getCalibratedNormalizedPoint(e, rect, prefsRef.current);
     const label =
       e.pointerType === 'pen' ? 'Caneta' : e.pointerType === 'touch' ? 'Toque' : 'Rato';
@@ -262,11 +324,18 @@ export function StylusCalibrationPad({ prefs, onResetPrefs }: StylusCalibrationP
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.pointerType === 'pen') lastPenTsRef.current = performance.now();
-    if (shouldRejectTouch(e.pointerType)) return;
+    if (activePointerIdRef.current === null || e.pointerId !== activePointerIdRef.current) {
+      return;
+    }
+    if (e.buttons === 0 && (e.pointerType === 'pen' || e.pointerType === 'mouse')) {
+      finishStroke(e);
+      return;
+    }
+
+    const rect = strokeRectRef.current ?? e.currentTarget.getBoundingClientRect();
 
     if (erasingRef.current) {
       e.preventDefault();
-      const rect = e.currentTarget.getBoundingClientRect();
       const coalesced = e.nativeEvent.getCoalescedEvents?.() ?? [e.nativeEvent];
       for (const ce of coalesced) {
         eraseNearby(getCalibratedNormalizedPoint(ce, rect, prefsRef.current));
@@ -278,7 +347,6 @@ export function StylusCalibrationPad({ prefs, onResetPrefs }: StylusCalibrationP
     if (!active) return;
 
     e.preventDefault();
-    const rect = e.currentTarget.getBoundingClientRect();
     const coalesced = e.nativeEvent.getCoalescedEvents?.() ?? [e.nativeEvent];
     const pts = active.points;
 
@@ -327,27 +395,28 @@ export function StylusCalibrationPad({ prefs, onResetPrefs }: StylusCalibrationP
   };
 
   const finishStroke = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    }
-    if (erasingRef.current) {
-      erasingRef.current = false;
+    if (activePointerIdRef.current === null || e.pointerId !== activePointerIdRef.current) {
       return;
     }
-    const active = activeStrokeRef.current;
-    if (!active) return;
-
-    strokesRef.current = [...strokesRef.current, active];
-    activeStrokeRef.current = null;
-    predictedRef.current = [];
-    setStrokeCount(strokesRef.current.length);
-
-    if (rafIdRef.current !== null) {
-      cancelAnimationFrame(rafIdRef.current);
-      rafIdRef.current = null;
+    const pointerId = e.pointerId;
+    if (e.type === 'pointerup' && activeStrokeRef.current) {
+      const rect = strokeRectRef.current ?? e.currentTarget.getBoundingClientRect();
+      const endPt = getCalibratedNormalizedPoint(e, rect, prefsRef.current);
+      const pts = activeStrokeRef.current.points;
+      const last = pts[pts.length - 1];
+      if (last && (endPt.x - last.x) ** 2 + (endPt.y - last.y) ** 2 > 0.00000025) {
+        pts.push(endPt);
+      }
     }
-    redrawStatic();
-    redrawLive();
+    activePointerIdRef.current = null;
+    try {
+      if (e.currentTarget.hasPointerCapture(pointerId)) {
+        e.currentTarget.releasePointerCapture(pointerId);
+      }
+    } catch {
+      // Safe cleanup
+    }
+    commitActivePadStroke();
   };
 
   const clearPad = () => {
@@ -378,10 +447,14 @@ export function StylusCalibrationPad({ prefs, onResetPrefs }: StylusCalibrationP
           onPointerMove={handlePointerMove}
           onPointerUp={finishStroke}
           onPointerCancel={finishStroke}
+          onLostPointerCapture={finishStroke}
+          onContextMenu={(e) => e.preventDefault()}
+          onDragStart={(e) => e.preventDefault()}
+          draggable={false}
           aria-label="Área de teste e calibração da caneta digital"
           className="absolute inset-0 w-full h-full cursor-crosshair"
           style={{
-            touchAction: prefs.palmRejection === 'stylus-only' ? 'pan-y' : 'none',
+            touchAction: 'none',
           }}
         />
         {strokeCount === 0 && (

@@ -4,14 +4,18 @@ import {
   CheckSquare,
   Compass,
   FolderOpen,
+  Pause,
   RotateCcw,
   Settings,
   Sun,
   TrendingUp,
+  Volume2,
   X,
 } from 'lucide-react';
 import { SectionId } from '../store/types';
 import { FocusTimerState } from '../store/useCadernoStore';
+import { AMBIENT_SOUND_MAP } from '../store/ambientEngine';
+import { AmbientMixerStore } from '../store/useAmbientMixer';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface SidebarProps {
@@ -20,6 +24,7 @@ interface SidebarProps {
   pendingReviewCount: number;
   todayPendingCount: number;
   timer: FocusTimerState;
+  ambient: AmbientMixerStore;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
@@ -63,6 +68,7 @@ export function Sidebar({
   pendingReviewCount,
   todayPendingCount,
   timer,
+  ambient,
   mobileOpen,
   onCloseMobile,
 }: SidebarProps) {
@@ -166,6 +172,34 @@ export function Sidebar({
                 </span>
               </div>
             </button>
+          )}
+
+          {ambient.isPlaying && ambient.slots.length > 0 && activeSection !== 'hoje' && (
+            <div className="w-full px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => handleSelect('hoje')}
+                className="flex items-center gap-2 min-w-0 text-left text-xs text-[var(--ink-2)] hover:text-[var(--ink)] transition-colors"
+                title="Abrir misturador de som ambiente em Hoje"
+              >
+                <Volume2 className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                <span className="truncate">
+                  {ambient.slots
+                    .map((s) => AMBIENT_SOUND_MAP[s.soundId]?.name)
+                    .filter(Boolean)
+                    .join(' + ')}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => ambient.togglePlay()}
+                aria-label="Pausar som ambiente"
+                title="Pausar som ambiente"
+                className="p-1 rounded-md text-[var(--ink-3)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)] transition-colors shrink-0"
+              >
+                <Pause className="w-3.5 h-3.5" />
+              </button>
+            </div>
           )}
 
           <div className="space-y-0.5">

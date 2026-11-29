@@ -64,6 +64,16 @@ export interface PdfPageAnnotations {
 /** Keyed by 0-based page index string ("0", "1", ...) */
 export type PdfAnnotationsMap = Record<string, PdfPageAnnotations>;
 
+/** Side-by-side writable notebook sheet paired next to a specific PDF page */
+export interface PdfSideSheet {
+  id: string;
+  template: PdfPageTemplate;
+  annotations: PdfPageAnnotations;
+}
+
+/** Keyed by 0-based PDF page index string ("0", "1", ...) -> 1 or more side sheets */
+export type PdfSideSheetsMap = Record<string, PdfSideSheet[]>;
+
 export interface PdfVersionSnapshot {
   id: string;
   savedAt: string;
@@ -72,6 +82,7 @@ export interface PdfVersionSnapshot {
   sizeBytes: number;
   pdfBytes: ArrayBuffer;
   annotations: PdfAnnotationsMap;
+  sideSheets?: PdfSideSheetsMap;
 }
 
 export interface PdfDocumentRecord {
@@ -84,6 +95,7 @@ export interface PdfDocumentRecord {
   sizeBytes: number;
   pdfBytes: ArrayBuffer;
   annotations: PdfAnnotationsMap;
+  sideSheets?: PdfSideSheetsMap;
   versions: PdfVersionSnapshot[];
 }
 
@@ -103,14 +115,30 @@ export function emptyPageAnnotations(): PdfPageAnnotations {
   return { strokes: [], texts: [], shapes: [], notes: [] };
 }
 
-export function countAnnotations(map: PdfAnnotationsMap): number {
+export function countPageAnnotations(page: PdfPageAnnotations | undefined): number {
+  if (!page) return 0;
+  return (
+    page.strokes.length +
+    page.texts.length +
+    page.shapes.length +
+    page.notes.length
+  );
+}
+
+export function countAnnotations(
+  map: PdfAnnotationsMap,
+  sideSheets?: PdfSideSheetsMap
+): number {
   let total = 0;
   for (const page of Object.values(map)) {
-    total +=
-      page.strokes.length +
-      page.texts.length +
-      page.shapes.length +
-      page.notes.length;
+    total += countPageAnnotations(page);
+  }
+  if (sideSheets) {
+    for (const list of Object.values(sideSheets)) {
+      for (const sheet of list) {
+        total += countPageAnnotations(sheet.annotations);
+      }
+    }
   }
   return total;
 }
@@ -118,3 +146,9 @@ export function countAnnotations(map: PdfAnnotationsMap): number {
 export function cloneAnnotationsMap(map: PdfAnnotationsMap): PdfAnnotationsMap {
   return JSON.parse(JSON.stringify(map)) as PdfAnnotationsMap;
 }
+
+export function cloneSideSheetsMap(map?: PdfSideSheetsMap): PdfSideSheetsMap {
+  if (!map) return {};
+  return JSON.parse(JSON.stringify(map)) as PdfSideSheetsMap;
+}
+

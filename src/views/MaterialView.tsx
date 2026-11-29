@@ -84,7 +84,26 @@ export function MaterialView({
   const [pdfBusy, setPdfBusy] = useState(false);
   const [pdfFeedback, setPdfFeedback] = useState<string | null>(null);
   const [showNotebookMenu, setShowNotebookMenu] = useState(false);
+  const notebookMenuRef = useRef<HTMLDivElement | null>(null);
   const pdfFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!showNotebookMenu) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (notebookMenuRef.current && !notebookMenuRef.current.contains(e.target as Node)) {
+        setShowNotebookMenu(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowNotebookMenu(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [showNotebookMenu]);
 
   const selectedDisciplineId = selectedDiscipline?.id ?? null;
 
@@ -552,7 +571,7 @@ export function MaterialView({
                       </button>
                     )}
 
-                    <div className="relative">
+                    <div className="relative" ref={notebookMenuRef}>
                       <button
                         type="button"
                         disabled={pdfBusy}
@@ -1154,9 +1173,7 @@ export function MaterialView({
           stylusPrefs={store.uiPrefs.stylus}
           onUpdateStylusPrefs={store.updateStylusPrefs}
           onClose={() => setOpenPdfId(null)}
-          onLibraryChanged={() => {
-            reloadDisciplinePdfs();
-          }}
+          onLibraryChanged={reloadDisciplinePdfs}
         />
       )}
     </div>

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   ChevronDown,
@@ -76,6 +76,13 @@ export function CorrectionView({
   const [newAssType, setNewAssType] = useState<AssessmentType>('Frequência');
   const [newAssDate, setNewAssDate] = useState(getTodayIso());
   const [newAssWeight, setNewAssWeight] = useState(40);
+
+  useEffect(() => {
+    if (!openNewAssessment) return;
+    if (!newAssDiscId || !store.academic.disciplines.some((d) => d.id === newAssDiscId)) {
+      setNewAssDiscId(store.academic.disciplines[0]?.id ?? '');
+    }
+  }, [openNewAssessment, newAssDiscId, store.academic.disciplines]);
 
   const scoreSummary = selectedAssessment
     ? computeAssessmentScore(selectedAssessment)
@@ -689,85 +696,112 @@ export function CorrectionView({
         title="Nova avaliação"
         subtitle="Fica disponível simultaneamente no Material, no Plano e na Correção."
       >
-        <form onSubmit={handleCreateAssessment} className="space-y-4">
-          <label className="block">
-            <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">
-              Disciplina
-            </span>
-            <select
-              value={newAssDiscId}
-              onChange={(e) => setNewAssDiscId(e.target.value)}
-              className="w-full text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
-            >
-              {store.academic.disciplines.map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="block">
-            <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">Título</span>
-            <input
-              type="text"
-              required
-              value={newAssTitle}
-              onChange={(e) => setNewAssTitle(e.target.value)}
-              placeholder="Ex: Frequência 2"
-              className="w-full text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
-            />
-          </label>
-          <div className="grid grid-cols-3 gap-3">
-            <label className="block">
-              <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">Tipo</span>
-              <select
-                value={newAssType}
-                onChange={(e) => setNewAssType(e.target.value as AssessmentType)}
-                className="w-full text-sm px-2.5 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
+        {store.academic.disciplines.length === 0 ? (
+          <div className="space-y-4">
+            <p className="text-sm text-[var(--ink-2)]">
+              Crie primeiro uma disciplina no Material para associar avaliações e calcular médias.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={onCloseNewAssessment}
+                className="px-4 py-2 text-sm text-[var(--ink-2)] hover:text-[var(--ink)]"
               >
-                <option value="Frequência">Frequência</option>
-                <option value="Exame">Exame</option>
-                <option value="Mini-teste">Mini-teste</option>
-                <option value="Trabalho">Trabalho</option>
+                Fechar
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onCloseNewAssessment();
+                  store.setActiveSection('material');
+                }}
+                className="px-4 py-2 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-sm font-medium hover:bg-[var(--accent-hover)]"
+              >
+                Ir para Material
+              </button>
+            </div>
+          </div>
+        ) : (
+          <form onSubmit={handleCreateAssessment} className="space-y-4">
+            <label className="block">
+              <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">
+                Disciplina
+              </span>
+              <select
+                value={newAssDiscId}
+                onChange={(e) => setNewAssDiscId(e.target.value)}
+                className="w-full text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
+              >
+                {store.academic.disciplines.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name}
+                  </option>
+                ))}
               </select>
             </label>
             <label className="block">
-              <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">Data</span>
+              <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">Título</span>
               <input
-                type="date"
-                value={newAssDate}
-                onChange={(e) => setNewAssDate(e.target.value)}
-                className="w-full font-mono-num text-sm px-2.5 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
+                type="text"
+                required
+                value={newAssTitle}
+                onChange={(e) => setNewAssTitle(e.target.value)}
+                placeholder="Ex: Frequência 2"
+                className="w-full text-sm px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
               />
             </label>
-            <label className="block">
-              <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">Peso (%)</span>
-              <input
-                type="number"
-                min={5}
-                max={100}
-                value={newAssWeight}
-                onChange={(e) => setNewAssWeight(Number(e.target.value))}
-                className="w-full font-mono-num text-sm px-2.5 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
-              />
-            </label>
-          </div>
-          <div className="flex justify-end gap-2 pt-2">
-            <button
-              type="button"
-              onClick={onCloseNewAssessment}
-              className="px-4 py-2 text-sm text-[var(--ink-2)] hover:text-[var(--ink)]"
-            >
-              Cancelar
-            </button>
-            <button
-              type="submit"
-              className="px-4 py-2 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-sm font-medium hover:bg-[var(--accent-hover)]"
-            >
-              Criar avaliação
-            </button>
-          </div>
-        </form>
+            <div className="grid grid-cols-3 gap-3">
+              <label className="block">
+                <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">Tipo</span>
+                <select
+                  value={newAssType}
+                  onChange={(e) => setNewAssType(e.target.value as AssessmentType)}
+                  className="w-full text-sm px-2.5 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
+                >
+                  <option value="Frequência">Frequência</option>
+                  <option value="Exame">Exame</option>
+                  <option value="Mini-teste">Mini-teste</option>
+                  <option value="Trabalho">Trabalho</option>
+                </select>
+              </label>
+              <label className="block">
+                <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">Data</span>
+                <input
+                  type="date"
+                  value={newAssDate}
+                  onChange={(e) => setNewAssDate(e.target.value)}
+                  className="w-full font-mono-num text-sm px-2.5 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
+                />
+              </label>
+              <label className="block">
+                <span className="block text-xs font-medium text-[var(--ink-2)] mb-1">Peso (%)</span>
+                <input
+                  type="number"
+                  min={5}
+                  max={100}
+                  value={newAssWeight}
+                  onChange={(e) => setNewAssWeight(Number(e.target.value))}
+                  className="w-full font-mono-num text-sm px-2.5 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
+                />
+              </label>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={onCloseNewAssessment}
+                className="px-4 py-2 text-sm text-[var(--ink-2)] hover:text-[var(--ink)]"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-sm font-medium hover:bg-[var(--accent-hover)]"
+              >
+                Criar avaliação
+              </button>
+            </div>
+          </form>
+        )}
       </Modal>
     </div>
   );

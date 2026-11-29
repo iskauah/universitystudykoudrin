@@ -4,14 +4,17 @@ import pdfjsWorker from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import {
   ArrowLeft,
+  ArrowLeftRight,
   ArrowUp,
   ArrowDown,
   Check,
   ChevronLeft,
   ChevronRight,
   Circle,
+  Columns2,
   Download,
   Eraser,
+  Expand,
   FilePlus2,
   Hand,
   Highlighter,
@@ -30,6 +33,7 @@ import {
   RotateCcw,
   RotateCw,
   Scissors,
+  Shrink,
   Sparkles,
   Square,
   Trash2,
@@ -38,8 +42,11 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { createId } from '../store/helpers';
 import {
   cloneAnnotationsMap,
+  cloneSideSheetsMap,
+  countPageAnnotations,
   emptyPageAnnotations,
   PdfAnnotationsMap,
   PdfDocumentRecord,
@@ -47,6 +54,8 @@ import {
   PdfPageAnnotations,
   PdfPageTemplate,
   PdfShapeKind,
+  PdfSideSheet,
+  PdfSideSheetsMap,
   PdfTool,
 } from '../store/pdfTypes';
 import { PalmRejectionMode, StylusPreferences } from '../store/types';
@@ -55,6 +64,7 @@ import {
   formatBytesPt,
   getPdfDocument,
   restorePdfVersion,
+  savePdfAnnotationsQuietly,
   updatePdfDocumentInPlace,
 } from '../store/pdfLibraryDb';
 import {
@@ -67,7 +77,8 @@ import {
   rotatePdfPage,
   triggerPdfDownload,
 } from '../store/pdfOperations';
-import { PdfPageCanvas } from './PdfPageCanvas';
+import { isGlobalPenRecentlyActive, PdfPageCanvas } from './PdfPageCanvas';
+import { SideSheetCanvas } from './SideSheetCanvas';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsWorker;
 
@@ -80,6 +91,11 @@ interface PdfStudioModalProps {
   onUpdateStylusPrefs: (patch: Partial<StylusPreferences>) => void;
   onClose: () => void;
   onLibraryChanged: () => void;
+}
+
+interface HistorySnapshot {
+  annotations: PdfAnnotationsMap;
+  sideSheets: PdfSideSheetsMap;
 }
 
 const PEN_COLORS = [
@@ -105,6 +121,22 @@ const PAGE_TEMPLATES: { id: PdfPageTemplate; label: string }[] = [
   { id: 'blank', label: 'Branco' },
 ];
 
+const MIN_ZOOM = 0.55;
+const MAX_ZOOM = 2.5;
+
+// Frozen module-level singletons preserve React.memo across untouched pages on every stroke
+const EMPTY_PAGE_ANN: PdfPageAnnotations = Object.freeze({
+  strokes: [],
+  shapes: [],
+  texts: [],
+  notes: [],
+});
+const EMPTY_SIDE_SHEETS: PdfSideSheet[] = Object.freeze([]) as unknown as PdfSideSheet[];
+
+function clampZoom(z: number): number {
+  return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number(z.toFixed(2))));
+}
+
 function formatVersionTime(iso: string): string {
   try {
     return new Intl.DateTimeFormat('pt-PT', {
@@ -116,6 +148,34 @@ function formatVersionTime(iso: string): string {
   } catch {
     return iso;
   }
+}
+
+function remapSideSheetsAfterDelete(
+  map: PdfSideSheetsMap,
+  deletedIndex: number,
+  oldPageCount: number
+): PdfSideSheetsMap {
+  const next: PdfSideSheetsMap = {};
+  let newIdx = 0;
+  for (let i = 0; i < oldPageCount; i++) {
+    if (i === deletedIndex) continue;
+    if (map[String(i)]) next[String(newIdx)] = map[String(i)];
+    newIdx++;
+  }
+  return next;
+}
+
+function remapSideSheetsAfterReorder(
+  map: PdfSideSheetsMap,
+  newOrder: number[]
+): PdfSideSheetsMap {
+  const next: PdfSideSheetsMap = {};
+  newOrder.forEach((oldIdx, newIdx) => {
+    if (map[String(oldIdx)]) {
+      next[String(newIdx)] = map[String(oldIdx)];
+    }
+  });
+  return next;
 }
 
 interface ThumbnailProps {
@@ -133,7 +193,7 @@ interface ThumbnailProps {
   onDropOnMe: () => void;
 }
 
-function PdfThumbnailItem({
+const PdfThumbnailItem = React.memo(function PdfThumbnailItem({
   pdfDoc,
   pageIndex,
   isCurrent,
@@ -271,7 +331,7 @@ function PdfThumbnailItem({
       </div>
     </div>
   );
-}
+});
 
 export function PdfStudioModal({
   documentId,
@@ -285,6 +345,7 @@ export function PdfStudioModal({
 }: PdfStudioModalProps) {
   const [record, setRecord] = useState<PdfDocumentRecord | null>(null);
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
+  const [structureVersion, setStructureVersion] = useState<number>(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -293,13 +354,18 @@ export function PdfStudioModal({
   const [shapeKind, setShapeKind] = useState<PdfShapeKind>('rect');
   const [penColor, setPenColor] = useState<string>(PEN_COLORS[0].hex);
   const [highlightColor, setHighlightColor] = useState<string>(HIGHLIGHT_COLORS[0].hex);
-  const [strokeWidth, setStrokeWidth] = useState<number>(2.5);
+  const [strokeWidth, setStrokeWidth] = useState<number>(2.4);
   const [fontSize, setFontSize] = useState<number>(16);
   const [autoShape, setAutoShape] = useState<boolean>(true);
   const [zoom, setZoom] = useState<number>(1);
+  const [pinchAbortSignal, setPinchAbortSignal] = useState<number>(0);
 
-  // Panels & selection
+  // Panels, clean-screen, full-screen & side-by-side sheet
   const [focusCanvas, setFocusCanvas] = useState<boolean>(false);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+  const [fullscreenToolbarVisible, setFullscreenToolbarVisible] = useState<boolean>(true);
+  const [showSideSheet, setShowSideSheet] = useState<boolean>(false);
+  const [sideSheetPosition, setSideSheetPosition] = useState<'right' | 'left'>('right');
   const [showThumbnails, setShowThumbnails] = useState<boolean>(true);
   const [showVersions, setShowVersions] = useState<boolean>(false);
   const [showMergePicker, setShowMergePicker] = useState<boolean>(false);
@@ -307,11 +373,20 @@ export function PdfStudioModal({
   const [currentPage, setCurrentPage] = useState<number>(0);
   const [selectedPages, setSelectedPages] = useState<number[]>([]);
   const [dragFromIdx, setDragFromIdx] = useState<number | null>(null);
+  const [pageDimsMap, setPageDimsMap] = useState<
+    Record<number, { width: number; height: number }>
+  >({});
 
-  // Annotations & Undo/Redo stacks
+  // Annotations, Side Sheets & Combined Undo/Redo stacks
   const [annotations, setAnnotations] = useState<PdfAnnotationsMap>({});
-  const undoStackRef = useRef<PdfAnnotationsMap[]>([]);
-  const redoStackRef = useRef<PdfAnnotationsMap[]>([]);
+  const [sideSheets, setSideSheets] = useState<PdfSideSheetsMap>({});
+  const annotationsStateRef = useRef<PdfAnnotationsMap>({});
+  annotationsStateRef.current = annotations;
+  const sideSheetsStateRef = useRef<PdfSideSheetsMap>({});
+  sideSheetsStateRef.current = sideSheets;
+
+  const undoStackRef = useRef<HistorySnapshot[]>([]);
+  const redoStackRef = useRef<HistorySnapshot[]>([]);
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
 
@@ -321,11 +396,36 @@ export function PdfStudioModal({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [busyOp, setBusyOp] = useState(false);
 
+  // Stable refs for zero-stutter auto-save & touch/pinch gestures
+  const studioRootRef = useRef<HTMLDivElement | null>(null);
+  const canvasScrollRef = useRef<HTMLDivElement | null>(null);
+  const canvasInnerRef = useRef<HTMLDivElement | null>(null);
+  const headerZoomLabelRef = useRef<HTMLButtonElement | null>(null);
+  const fsZoomLabelRef = useRef<HTMLSpanElement | null>(null);
   const saveTimerRef = useRef<number | null>(null);
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const isDrawingRef = useRef<boolean>(false);
-  const pendingSaveMapRef = useRef<PdfAnnotationsMap | null>(null);
+  const isPenDrawingRef = useRef<boolean>(false);
+  const dirtySinceOpenRef = useRef<boolean>(false);
+  const pendingSaveRef = useRef<{
+    annotations: PdfAnnotationsMap;
+    sideSheets: PdfSideSheetsMap;
+  } | null>(null);
   const mergeFileInputRef = useRef<HTMLInputElement | null>(null);
   const loadingTaskRef = useRef<ReturnType<typeof pdfjsLib.getDocument> | null>(null);
+  const onLibraryChangedRef = useRef(onLibraryChanged);
+  onLibraryChangedRef.current = onLibraryChanged;
+
+  const focusCanvasRef = useRef(focusCanvas);
+  focusCanvasRef.current = focusCanvas;
+  const isFullscreenRef = useRef(isFullscreen);
+  isFullscreenRef.current = isFullscreen;
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const toolRef = useRef(tool);
+  toolRef.current = tool;
+  const stylusPrefsRef = useRef(stylusPrefs);
+  stylusPrefsRef.current = stylusPrefs;
 
   const flashStatus = useCallback((msg: string) => {
     setStatusMessage(msg);
@@ -361,7 +461,19 @@ export function PdfStudioModal({
         }
         setRecord(doc);
         setDocName(doc.name);
-        setAnnotations(cloneAnnotationsMap(doc.annotations));
+        const loadedAnn = cloneAnnotationsMap(doc.annotations);
+        const loadedSide = cloneSideSheetsMap(doc.sideSheets);
+        setAnnotations(loadedAnn);
+        setSideSheets(loadedSide);
+
+        // If the document already has written side sheets, surface them automatically
+        const hasWrittenSideSheets = Object.values(loadedSide).some((list) =>
+          list.some((s) => countPageAnnotations(s.annotations) > 0)
+        );
+        if (hasWrittenSideSheets) {
+          setShowSideSheet(true);
+        }
+
         await loadPdfProxy(doc.pdfBytes);
       } catch {
         if (active) setError('Não foi possível abrir o ficheiro PDF.');
@@ -384,134 +496,609 @@ export function PdfStudioModal({
     };
   }, []);
 
-  // Continuous debounced in-place auto-save that never interrupts an active stylus stroke
+  // Sync browser Fullscreen API exit (e.g. Escape key) with React state
+  useEffect(() => {
+    const onFsChange = () => {
+      const activeEl = document.fullscreenElement;
+      if (!activeEl && isFullscreenRef.current) {
+        setIsFullscreen(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const enterFullscreen = useCallback(async () => {
+    setIsFullscreen(true);
+    setFocusCanvas(true);
+    setFullscreenToolbarVisible(true);
+    try {
+      if (studioRootRef.current && !document.fullscreenElement) {
+        await studioRootRef.current.requestFullscreen();
+      }
+    } catch {
+      // Fallback gracefully inside sandboxed iframes: full-bleed viewport overlay still fills 100%
+    }
+  }, []);
+
+  const exitFullscreen = useCallback(async () => {
+    setIsFullscreen(false);
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      }
+    } catch {
+      // Safe fallback
+    }
+  }, []);
+
+  const toggleFullscreen = useCallback(() => {
+    if (isFullscreenRef.current) {
+      void exitFullscreen();
+    } else {
+      void enterFullscreen();
+    }
+  }, [enterFullscreen, exitFullscreen]);
+
+  // Serialized quiet persistence: guarantees in-order IDB writes and zero lost strokes
+  const flushQuietSaveNow = useCallback((): Promise<void> => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const payload = pendingSaveRef.current;
+    if (!payload) return saveQueueRef.current;
+    pendingSaveRef.current = null;
+
+    const nextWrite = saveQueueRef.current
+      .catch(() => undefined)
+      .then(async () => {
+        try {
+          await savePdfAnnotationsQuietly(
+            documentId,
+            payload.annotations,
+            payload.sideSheets
+          );
+          if (!pendingSaveRef.current) {
+            setSaveStatus('saved');
+          }
+        } catch {
+          // Preserve unsaved payload so a retry or close flush persists it
+          if (!pendingSaveRef.current) {
+            pendingSaveRef.current = payload;
+          }
+        }
+      });
+    saveQueueRef.current = nextWrite;
+    return nextWrite;
+  }, [documentId]);
+
+  // Ultra-lightweight, zero-stutter debounced auto-save:
+  // - Never fires while pen/finger is actively touching the screen
+  // - Uses serialized single IDB transactions without cloning multi-MB pdfBytes
+  // - Never triggers setRecord() or thumbnail remounts or background library reloads mid-writing
   const scheduleAnnotationAutoSave = useCallback(
-    (nextMap: PdfAnnotationsMap) => {
-      pendingSaveMapRef.current = nextMap;
+    (nextAnn: PdfAnnotationsMap, nextSide: PdfSideSheetsMap) => {
+      pendingSaveRef.current = { annotations: nextAnn, sideSheets: nextSide };
+      dirtySinceOpenRef.current = true;
       setSaveStatus('saving');
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
       if (isDrawingRef.current) return;
-      saveTimerRef.current = window.setTimeout(async () => {
+
+      saveTimerRef.current = window.setTimeout(() => {
+        saveTimerRef.current = null;
         if (isDrawingRef.current) return;
-        const payload = pendingSaveMapRef.current;
-        if (!payload) return;
-        pendingSaveMapRef.current = null;
-        try {
-          const updated = await updatePdfDocumentInPlace(documentId, {
-            annotations: payload,
-          });
-          if (updated) {
-            setRecord(updated);
-            onLibraryChanged();
-          }
-          setSaveStatus('saved');
-        } catch {
-          setSaveStatus('saved');
-        }
-      }, 520);
+        void flushQuietSaveNow();
+      }, 1200);
     },
-    [documentId, onLibraryChanged]
+    [flushQuietSaveNow]
   );
 
+  // Immediately persist pending strokes if user switches tab, closes lid, or reloads PWA
+  useEffect(() => {
+    const flushOnHide = () => {
+      if (document.visibilityState === 'hidden' && pendingSaveRef.current) {
+        void flushQuietSaveNow();
+      }
+    };
+    const flushOnPageHide = () => {
+      if (pendingSaveRef.current) {
+        void flushQuietSaveNow();
+      }
+    };
+    document.addEventListener('visibilitychange', flushOnHide);
+    window.addEventListener('pagehide', flushOnPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', flushOnHide);
+      window.removeEventListener('pagehide', flushOnPageHide);
+    };
+  }, [flushQuietSaveNow]);
+
   const handleDrawingStateChange = useCallback(
-    (drawing: boolean) => {
+    (drawing: boolean, pointerType?: string) => {
       isDrawingRef.current = drawing;
-      if (!drawing && pendingSaveMapRef.current) {
-        scheduleAnnotationAutoSave(pendingSaveMapRef.current);
+      if (drawing) {
+        if (pointerType === 'pen' || pointerType === 'mouse') {
+          isPenDrawingRef.current = true;
+        }
+        // Pause any pending auto-save timer while the stylus is actively moving
+        if (saveTimerRef.current) {
+          window.clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = null;
+        }
+        return;
+      }
+      isPenDrawingRef.current = false;
+      if (pendingSaveRef.current) {
+        scheduleAnnotationAutoSave(
+          pendingSaveRef.current.annotations,
+          pendingSaveRef.current.sideSheets
+        );
       }
     },
     [scheduleAnnotationAutoSave]
   );
 
+  const pushUndoSnapshot = useCallback(() => {
+    undoStackRef.current = [
+      ...undoStackRef.current.slice(-39),
+      {
+        annotations: cloneAnnotationsMap(annotationsStateRef.current),
+        sideSheets: cloneSideSheetsMap(sideSheetsStateRef.current),
+      },
+    ];
+    redoStackRef.current = [];
+    setCanUndo(true);
+    setCanRedo(false);
+  }, []);
+
   const handlePageAnnotationsChange = useCallback(
     (pageIndex: number, nextPageAnn: PdfPageAnnotations, commitHistory: boolean = true) => {
-      setAnnotations((prev) => {
-        if (commitHistory) {
-          undoStackRef.current = [...undoStackRef.current.slice(-39), cloneAnnotationsMap(prev)];
-          redoStackRef.current = [];
-          setCanUndo(true);
-          setCanRedo(false);
-        }
-        const nextMap: PdfAnnotationsMap = {
-          ...prev,
-          [String(pageIndex)]: nextPageAnn,
-        };
-        if (commitHistory) {
-          scheduleAnnotationAutoSave(nextMap);
-        }
-        return nextMap;
-      });
+      if (commitHistory) {
+        pushUndoSnapshot();
+      }
+      const nextMap: PdfAnnotationsMap = {
+        ...annotationsStateRef.current,
+        [String(pageIndex)]: nextPageAnn,
+      };
+      annotationsStateRef.current = nextMap;
+      setAnnotations(nextMap);
+      if (commitHistory) {
+        scheduleAnnotationAutoSave(nextMap, sideSheetsStateRef.current);
+      }
+    },
+    [pushUndoSnapshot, scheduleAnnotationAutoSave]
+  );
+
+  const handleSideSheetAnnotationsChange = useCallback(
+    (
+      pageIndex: number,
+      sheetIndex: number,
+      nextPageAnn: PdfPageAnnotations,
+      commitHistory: boolean = true
+    ) => {
+      if (commitHistory) {
+        pushUndoSnapshot();
+      }
+      const key = String(pageIndex);
+      const existingList = sideSheetsStateRef.current[key] ?? [
+        {
+          id: createId('side'),
+          template: 'dotted' as PdfPageTemplate,
+          annotations: emptyPageAnnotations(),
+        },
+      ];
+      const nextList = existingList.map((sheet, idx) =>
+        idx === sheetIndex ? { ...sheet, annotations: nextPageAnn } : sheet
+      );
+      const nextSide: PdfSideSheetsMap = {
+        ...sideSheetsStateRef.current,
+        [key]: nextList,
+      };
+      sideSheetsStateRef.current = nextSide;
+      setSideSheets(nextSide);
+      if (commitHistory) {
+        scheduleAnnotationAutoSave(annotationsStateRef.current, nextSide);
+      }
+    },
+    [pushUndoSnapshot, scheduleAnnotationAutoSave]
+  );
+
+  const handleSideSheetTemplateChange = useCallback(
+    (pageIndex: number, sheetIndex: number, template: PdfPageTemplate) => {
+      const key = String(pageIndex);
+      const existingList = sideSheetsStateRef.current[key] ?? [
+        {
+          id: createId('side'),
+          template,
+          annotations: emptyPageAnnotations(),
+        },
+      ];
+      const nextList = existingList.map((sheet, idx) =>
+        idx === sheetIndex ? { ...sheet, template } : sheet
+      );
+      const nextSide: PdfSideSheetsMap = {
+        ...sideSheetsStateRef.current,
+        [key]: nextList,
+      };
+      sideSheetsStateRef.current = nextSide;
+      setSideSheets(nextSide);
+      scheduleAnnotationAutoSave(annotationsStateRef.current, nextSide);
     },
     [scheduleAnnotationAutoSave]
+  );
+
+  const handleAddSideSheet = useCallback(
+    (pageIndex: number, template: PdfPageTemplate) => {
+      pushUndoSnapshot();
+      const key = String(pageIndex);
+      const existingList: PdfSideSheet[] = sideSheetsStateRef.current[key] ?? [
+        {
+          id: createId('side'),
+          template,
+          annotations: emptyPageAnnotations(),
+        },
+      ];
+      const nextList: PdfSideSheet[] = [
+        ...existingList,
+        {
+          id: createId('side'),
+          template,
+          annotations: emptyPageAnnotations(),
+        },
+      ];
+      const nextSide: PdfSideSheetsMap = {
+        ...sideSheetsStateRef.current,
+        [key]: nextList,
+      };
+      sideSheetsStateRef.current = nextSide;
+      setSideSheets(nextSide);
+      scheduleAnnotationAutoSave(annotationsStateRef.current, nextSide);
+      flashStatus(`Folha lateral #${nextList.length} adicionada à página ${pageIndex + 1}.`);
+    },
+    [pushUndoSnapshot, scheduleAnnotationAutoSave, flashStatus]
+  );
+
+  const handleRemoveOrClearSideSheet = useCallback(
+    (pageIndex: number, sheetIndex: number) => {
+      pushUndoSnapshot();
+      const key = String(pageIndex);
+      const existingList = sideSheetsStateRef.current[key] ?? [];
+      let nextList: PdfSideSheet[];
+      if (existingList.length > 1) {
+        nextList = existingList.filter((_, idx) => idx !== sheetIndex);
+      } else {
+        const tpl = existingList[0]?.template ?? 'dotted';
+        nextList = [
+          {
+            id: existingList[0]?.id ?? createId('side'),
+            template: tpl,
+            annotations: emptyPageAnnotations(),
+          },
+        ];
+      }
+      const nextSide: PdfSideSheetsMap = {
+        ...sideSheetsStateRef.current,
+        [key]: nextList,
+      };
+      sideSheetsStateRef.current = nextSide;
+      setSideSheets(nextSide);
+      scheduleAnnotationAutoSave(annotationsStateRef.current, nextSide);
+    },
+    [pushUndoSnapshot, scheduleAnnotationAutoSave]
+  );
+
+  const handlePageDimsChange = useCallback(
+    (pageIndex: number, dims: { width: number; height: number }) => {
+      setPageDimsMap((prev) => {
+        const cur = prev[pageIndex];
+        if (cur && cur.width === dims.width && cur.height === dims.height) return prev;
+        return { ...prev, [pageIndex]: dims };
+      });
+    },
+    []
   );
 
   const handleUndo = useCallback(() => {
     if (undoStackRef.current.length === 0) return;
     const previous = undoStackRef.current.pop()!;
-    setAnnotations((curr) => {
-      redoStackRef.current.push(cloneAnnotationsMap(curr));
-      setCanUndo(undoStackRef.current.length > 0);
-      setCanRedo(true);
-      scheduleAnnotationAutoSave(previous);
-      return previous;
+    redoStackRef.current.push({
+      annotations: cloneAnnotationsMap(annotationsStateRef.current),
+      sideSheets: cloneSideSheetsMap(sideSheetsStateRef.current),
     });
+    annotationsStateRef.current = previous.annotations;
+    sideSheetsStateRef.current = previous.sideSheets;
+    setAnnotations(previous.annotations);
+    setSideSheets(previous.sideSheets);
+    setCanUndo(undoStackRef.current.length > 0);
+    setCanRedo(true);
+    scheduleAnnotationAutoSave(previous.annotations, previous.sideSheets);
   }, [scheduleAnnotationAutoSave]);
 
   const handleRedo = useCallback(() => {
     if (redoStackRef.current.length === 0) return;
     const next = redoStackRef.current.pop()!;
-    setAnnotations((curr) => {
-      undoStackRef.current.push(cloneAnnotationsMap(curr));
-      setCanUndo(true);
-      setCanRedo(redoStackRef.current.length > 0);
-      scheduleAnnotationAutoSave(next);
-      return next;
+    undoStackRef.current.push({
+      annotations: cloneAnnotationsMap(annotationsStateRef.current),
+      sideSheets: cloneSideSheetsMap(sideSheetsStateRef.current),
     });
+    annotationsStateRef.current = next.annotations;
+    sideSheetsStateRef.current = next.sideSheets;
+    setAnnotations(next.annotations);
+    setSideSheets(next.sideSheets);
+    setCanUndo(true);
+    setCanRedo(redoStackRef.current.length > 0);
+    scheduleAnnotationAutoSave(next.annotations, next.sideSheets);
   }, [scheduleAnnotationAutoSave]);
 
-  // Keyboard shortcuts: Ctrl+Z / Ctrl+Shift+Z, Escape to close
+  // Two-finger Pinch-to-Zoom + Pan (ONLY in Modo Tela Limpa / focusCanvas)
+  // + smooth 1-finger touch scroll when canvas rejects touch (Só Caneta / Palma Auto)
+  useEffect(() => {
+    const scrollEl = canvasScrollRef.current;
+    if (!scrollEl) return;
+
+    const activeTouches = new Map<number, { x: number; y: number }>();
+    let pinchState: {
+      startDist: number;
+      startZoom: number;
+      liveZoom: number;
+      originX: number;
+      originY: number;
+      startMidX: number;
+      startMidY: number;
+      currMidX: number;
+      currMidY: number;
+    } | null = null;
+
+    const updateZoomLabelsDirect = (z: number) => {
+      const text = `${Math.round(z * 100)}%`;
+      if (headerZoomLabelRef.current) headerZoomLabelRef.current.textContent = text;
+      if (fsZoomLabelRef.current) fsZoomLabelRef.current.textContent = text;
+    };
+
+    const resetPinchVisuals = () => {
+      if (canvasInnerRef.current) {
+        canvasInnerRef.current.style.transform = '';
+        canvasInnerRef.current.style.transformOrigin = '';
+        canvasInnerRef.current.style.willChange = '';
+      }
+      pinchState = null;
+      updateZoomLabelsDirect(zoomRef.current);
+    };
+
+    const getTwoTouches = () => {
+      const vals = Array.from(activeTouches.values());
+      return vals.length === 2 ? ([vals[0], vals[1]] as const) : null;
+    };
+
+    const isTouchRejectedForDrawing = () => {
+      const isDrawingTool =
+        toolRef.current === 'pen' ||
+        toolRef.current === 'highlighter' ||
+        toolRef.current === 'shape' ||
+        toolRef.current === 'eraser';
+      if (!isDrawingTool) return false;
+      const mode = stylusPrefsRef.current.palmRejection;
+      if (mode === 'stylus-only') return true;
+      if (mode === 'auto' && isGlobalPenRecentlyActive(15000)) return true;
+      return false;
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.pointerType !== 'touch') return;
+      // Never process finger gestures while the physical stylus is actively drawing
+      if (isPenDrawingRef.current) return;
+
+      activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      // Start two-finger pinch-to-zoom ONLY in Modo Tela Limpa (focusCanvas === true)
+      if (activeTouches.size === 2 && focusCanvasRef.current) {
+        // Abort any accidental 1-finger touch stroke started in Caneta+toque mode
+        setPinchAbortSignal((n) => n + 1);
+        const pair = getTwoTouches();
+        if (!pair) return;
+        const [a, b] = pair;
+        const dist = Math.max(12, Math.hypot(b.x - a.x, b.y - a.y));
+        const midX = (a.x + b.x) / 2;
+        const midY = (a.y + b.y) / 2;
+        const rect = scrollEl.getBoundingClientRect();
+        const originX = scrollEl.scrollLeft + (midX - rect.left);
+        const originY = scrollEl.scrollTop + (midY - rect.top);
+        pinchState = {
+          startDist: dist,
+          startZoom: zoomRef.current,
+          liveZoom: zoomRef.current,
+          originX,
+          originY,
+          startMidX: midX,
+          startMidY: midY,
+          currMidX: midX,
+          currMidY: midY,
+        };
+        if (canvasInnerRef.current) {
+          canvasInnerRef.current.style.willChange = 'transform';
+        }
+      }
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (e.pointerType !== 'touch') return;
+      if (!activeTouches.has(e.pointerId)) return;
+
+      // Cancel any ongoing touch pan/pinch immediately if the physical stylus begins drawing
+      if (isPenDrawingRef.current) {
+        activeTouches.clear();
+        if (pinchState) resetPinchVisuals();
+        return;
+      }
+
+      const prev = activeTouches.get(e.pointerId)!;
+      const dx = e.clientX - prev.x;
+      const dy = e.clientY - prev.y;
+      activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      // Case A: Active 2-finger pinch + pan in Modo Tela Limpa (0 React re-renders during gesture)
+      if (pinchState && activeTouches.size === 2 && focusCanvasRef.current) {
+        e.preventDefault();
+        const pair = getTwoTouches();
+        if (!pair) return;
+        const [a, b] = pair;
+        const dist = Math.max(12, Math.hypot(b.x - a.x, b.y - a.y));
+        const midX = (a.x + b.x) / 2;
+        const midY = (a.y + b.y) / 2;
+        pinchState.currMidX = midX;
+        pinchState.currMidY = midY;
+
+        const rawTarget = pinchState.startZoom * (dist / pinchState.startDist);
+        const clampedTarget = clampZoom(rawTarget);
+        pinchState.liveZoom = clampedTarget;
+        const scaleRatio = clampedTarget / pinchState.startZoom;
+        const panDx = midX - pinchState.startMidX;
+        const panDy = midY - pinchState.startMidY;
+
+        if (canvasInnerRef.current) {
+          canvasInnerRef.current.style.transformOrigin = `${pinchState.originX}px ${pinchState.originY}px`;
+          canvasInnerRef.current.style.transform = `translate3d(${panDx}px, ${panDy}px, 0) scale(${scaleRatio})`;
+        }
+        updateZoomLabelsDirect(clampedTarget);
+        return;
+      }
+
+      // Case B: Smooth 1-finger touch scroll while in Só Caneta / Palma Auto
+      if (activeTouches.size === 1 && !pinchState && isTouchRejectedForDrawing()) {
+        scrollEl.scrollLeft -= dx;
+        scrollEl.scrollTop -= dy;
+      }
+    };
+
+    const finishTouch = (e: PointerEvent) => {
+      if (e.pointerType !== 'touch') return;
+      if (!activeTouches.has(e.pointerId)) return;
+      activeTouches.delete(e.pointerId);
+
+      if (pinchState && activeTouches.size < 2) {
+        const committedZoom = pinchState.liveZoom;
+        const ratio = committedZoom / pinchState.startZoom;
+        const rect = scrollEl.getBoundingClientRect();
+        const targetScrollLeft =
+          pinchState.originX * ratio - (pinchState.currMidX - rect.left);
+        const targetScrollTop =
+          pinchState.originY * ratio - (pinchState.currMidY - rect.top);
+
+        if (canvasInnerRef.current) {
+          canvasInnerRef.current.style.transform = '';
+          canvasInnerRef.current.style.transformOrigin = '';
+          canvasInnerRef.current.style.willChange = '';
+        }
+        pinchState = null;
+
+        if (Math.abs(committedZoom - zoomRef.current) >= 0.01) {
+          setZoom(committedZoom);
+          requestAnimationFrame(() => {
+            scrollEl.scrollLeft = Math.max(0, targetScrollLeft);
+            scrollEl.scrollTop = Math.max(0, targetScrollTop);
+          });
+        } else {
+          // Even if zoom didn't change, apply any 2-finger pan offset smoothly
+          scrollEl.scrollLeft = Math.max(0, targetScrollLeft);
+          scrollEl.scrollTop = Math.max(0, targetScrollTop);
+          updateZoomLabelsDirect(zoomRef.current);
+        }
+      }
+    };
+
+    const handleWindowBlur = () => {
+      activeTouches.clear();
+      if (pinchState) resetPinchVisuals();
+    };
+
+    // Prevent browser native page-level zoom hijack during 2-finger pinch inside Tela Limpa
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length >= 2 && focusCanvasRef.current) {
+        e.preventDefault();
+      }
+    };
+
+    // Capture pointerdown on scrollEl, and listen on window for pointerup/cancel so fingers
+    // lifted outside scrollEl NEVER leak stale entries into activeTouches.
+    scrollEl.addEventListener('pointerdown', onPointerDown, { capture: true, passive: true });
+    scrollEl.addEventListener('pointermove', onPointerMove, { passive: false });
+    scrollEl.addEventListener('touchmove', onTouchMove, { passive: false });
+    window.addEventListener('pointerup', finishTouch, { passive: true });
+    window.addEventListener('pointercancel', finishTouch, { passive: true });
+    window.addEventListener('blur', handleWindowBlur);
+
+    return () => {
+      scrollEl.removeEventListener('pointerdown', onPointerDown, { capture: true });
+      scrollEl.removeEventListener('pointermove', onPointerMove);
+      scrollEl.removeEventListener('touchmove', onTouchMove);
+      window.removeEventListener('pointerup', finishTouch);
+      window.removeEventListener('pointercancel', finishTouch);
+      window.removeEventListener('blur', handleWindowBlur);
+    };
+  }, [loading]);
+
+  // Keyboard shortcuts: Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y, Escape exits fullscreen
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      const inInput =
-        target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA';
+      const inInput = target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA';
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z' && !inInput) {
         e.preventDefault();
         if (e.shiftKey) handleRedo();
         else handleUndo();
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y' && !inInput) {
+        e.preventDefault();
+        handleRedo();
+      } else if (e.key === 'Escape' && isFullscreenRef.current && !inInput) {
+        e.preventDefault();
+        void exitFullscreen();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [handleUndo, handleRedo]);
+  }, [handleUndo, handleRedo, exitFullscreen]);
 
   // Helper to commit structural PDF mutation in-place with version snapshot
   const commitStructuralUpdate = useCallback(
     async (
       nextBytes: ArrayBuffer,
       nextAnn: PdfAnnotationsMap,
+      nextSide: PdfSideSheetsMap,
       nextPageCount: number,
       snapshotLabel: string
     ) => {
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      pendingSaveRef.current = null;
       setBusyOp(true);
       setSaveStatus('saving');
       try {
         const updated = await updatePdfDocumentInPlace(documentId, {
           pdfBytes: nextBytes,
           annotations: nextAnn,
+          sideSheets: nextSide,
           pageCount: nextPageCount,
           snapshotLabel,
         });
         if (updated) {
           setRecord(updated);
-          setAnnotations(cloneAnnotationsMap(updated.annotations));
+          const clonedAnn = cloneAnnotationsMap(updated.annotations);
+          const clonedSide = cloneSideSheetsMap(updated.sideSheets);
+          annotationsStateRef.current = clonedAnn;
+          sideSheetsStateRef.current = clonedSide;
+          setAnnotations(clonedAnn);
+          setSideSheets(clonedSide);
+          setStructureVersion((v) => v + 1);
           undoStackRef.current = [];
           redoStackRef.current = [];
           setCanUndo(false);
           setCanRedo(false);
           setSelectedPages([]);
           await loadPdfProxy(updated.pdfBytes);
-          onLibraryChanged();
+          onLibraryChangedRef.current();
           flashStatus(snapshotLabel);
         }
       } finally {
@@ -519,16 +1106,17 @@ export function PdfStudioModal({
         setSaveStatus('saved');
       }
     },
-    [documentId, loadPdfProxy, onLibraryChanged, flashStatus]
+    [documentId, loadPdfProxy, flashStatus]
   );
 
   // Phase 2: Page operations
   const handleRotatePage = async (pageIndex: number, delta: 90 | -90) => {
     if (!record || busyOp) return;
-    const res = await rotatePdfPage(record.pdfBytes, annotations, pageIndex, delta);
+    const res = await rotatePdfPage(record.pdfBytes, annotationsStateRef.current, pageIndex, delta);
     await commitStructuralUpdate(
       res.pdfBytes,
       res.annotations,
+      sideSheetsStateRef.current,
       record.pageCount,
       `Página ${pageIndex + 1} rodada ${delta > 0 ? '+90°' : '-90°'}`
     );
@@ -536,10 +1124,16 @@ export function PdfStudioModal({
 
   const handleDeletePage = async (pageIndex: number) => {
     if (!record || record.pageCount <= 1 || busyOp) return;
-    const res = await deletePdfPage(record.pdfBytes, annotations, pageIndex);
+    const res = await deletePdfPage(record.pdfBytes, annotationsStateRef.current, pageIndex);
+    const remappedSide = remapSideSheetsAfterDelete(
+      sideSheetsStateRef.current,
+      pageIndex,
+      record.pageCount
+    );
     await commitStructuralUpdate(
       res.pdfBytes,
       res.annotations,
+      remappedSide,
       res.pageCount,
       `Página ${pageIndex + 1} eliminada`
     );
@@ -552,10 +1146,12 @@ export function PdfStudioModal({
     const order = Array.from({ length: record.pageCount }, (_, i) => i);
     const [moved] = order.splice(fromIdx, 1);
     order.splice(toIdx, 0, moved);
-    const res = await reorderPdfPages(record.pdfBytes, annotations, order);
+    const res = await reorderPdfPages(record.pdfBytes, annotationsStateRef.current, order);
+    const remappedSide = remapSideSheetsAfterReorder(sideSheetsStateRef.current, order);
     await commitStructuralUpdate(
       res.pdfBytes,
       res.annotations,
+      remappedSide,
       res.pageCount,
       `Página ${fromIdx + 1} movida para ${toIdx + 1}`
     );
@@ -566,7 +1162,11 @@ export function PdfStudioModal({
     if (!record || selectedPages.length === 0 || busyOp) return;
     setBusyOp(true);
     try {
-      const res = await extractPdfPages(record.pdfBytes, annotations, selectedPages);
+      const res = await extractPdfPages(
+        record.pdfBytes,
+        annotationsStateRef.current,
+        selectedPages
+      );
       const baseName = record.name.replace(/\.pdf$/i, '');
       const pageList = [...selectedPages]
         .sort((a, b) => a - b)
@@ -582,7 +1182,7 @@ export function PdfStudioModal({
         initialLabel: `Extraído de ${record.name}`,
       });
       setSelectedPages([]);
-      onLibraryChanged();
+      onLibraryChangedRef.current();
       flashStatus(`Novo PDF criado em Material: ${extractedName}`);
     } finally {
       setBusyOp(false);
@@ -596,7 +1196,8 @@ export function PdfStudioModal({
     const res = await appendBlankPageToPdf(record.pdfBytes, template);
     await commitStructuralUpdate(
       res.pdfBytes,
-      annotations,
+      annotationsStateRef.current,
+      sideSheetsStateRef.current,
       res.pageCount,
       `Página (${tplLabel.toLowerCase()}) adicionada (${res.pageCount} págs)`
     );
@@ -609,12 +1210,13 @@ export function PdfStudioModal({
     if (!other) return;
     setShowMergePicker(false);
     const res = await mergePdfDocuments([
-      { pdfBytes: record.pdfBytes, annotations },
+      { pdfBytes: record.pdfBytes, annotations: annotationsStateRef.current },
       { pdfBytes: other.pdfBytes, annotations: other.annotations },
     ]);
     await commitStructuralUpdate(
       res.pdfBytes,
       res.annotations,
+      sideSheetsStateRef.current,
       res.pageCount,
       `Fundido com ${other.name}`
     );
@@ -627,12 +1229,13 @@ export function PdfStudioModal({
     setShowMergePicker(false);
     const bytes = await file.arrayBuffer();
     const res = await mergePdfDocuments([
-      { pdfBytes: record.pdfBytes, annotations },
+      { pdfBytes: record.pdfBytes, annotations: annotationsStateRef.current },
       { pdfBytes: bytes },
     ]);
     await commitStructuralUpdate(
       res.pdfBytes,
       res.annotations,
+      sideSheetsStateRef.current,
       res.pageCount,
       `Fundido com ${file.name}`
     );
@@ -641,15 +1244,21 @@ export function PdfStudioModal({
   // Phase 4: Save version snapshot & restore version
   const handleSaveVersionSnapshot = async () => {
     if (!record || busyOp) return;
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    pendingSaveRef.current = null;
     setSaveStatus('saving');
     const updated = await updatePdfDocumentInPlace(documentId, {
       name: docName,
-      annotations,
+      annotations: annotationsStateRef.current,
+      sideSheets: sideSheetsStateRef.current,
       snapshotLabel: 'Anotações guardadas',
     });
     if (updated) {
       setRecord(updated);
-      onLibraryChanged();
+      onLibraryChangedRef.current();
       flashStatus(`Versão v${updated.versions.length} guardada.`);
     }
     setSaveStatus('saved');
@@ -663,13 +1272,19 @@ export function PdfStudioModal({
       const updated = await restorePdfVersion(documentId, versionId);
       if (updated) {
         setRecord(updated);
-        setAnnotations(cloneAnnotationsMap(updated.annotations));
+        const clonedAnn = cloneAnnotationsMap(updated.annotations);
+        const clonedSide = cloneSideSheetsMap(updated.sideSheets);
+        annotationsStateRef.current = clonedAnn;
+        sideSheetsStateRef.current = clonedSide;
+        setAnnotations(clonedAnn);
+        setSideSheets(clonedSide);
+        setStructureVersion((v) => v + 1);
         undoStackRef.current = [];
         redoStackRef.current = [];
         setCanUndo(false);
         setCanRedo(false);
         await loadPdfProxy(updated.pdfBytes);
-        onLibraryChanged();
+        onLibraryChangedRef.current();
         flashStatus('Versão anterior restaurada.');
       }
     } finally {
@@ -682,9 +1297,14 @@ export function PdfStudioModal({
     if (!record || busyOp) return;
     setBusyOp(true);
     try {
-      const baked = await exportAnnotatedPdf(record.pdfBytes, annotations);
+      const baked = await exportAnnotatedPdf(
+        record.pdfBytes,
+        annotationsStateRef.current,
+        sideSheetsStateRef.current,
+        stylusPrefs.strokeMode
+      );
       triggerPdfDownload(baked, docName || record.name);
-      flashStatus('PDF exportado com anotações.');
+      flashStatus('PDF exportado com anotações e folhas laterais.');
     } finally {
       setBusyOp(false);
     }
@@ -695,13 +1315,47 @@ export function PdfStudioModal({
     const updated = await updatePdfDocumentInPlace(documentId, { name: docName.trim() });
     if (updated) {
       setRecord(updated);
-      onLibraryChanged();
+      onLibraryChangedRef.current();
     }
+  };
+
+  const handleCloseStudio = async () => {
+    // Blur any open text annotation box so its final characters commit before flushing
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    if (pendingSaveRef.current || dirtySinceOpenRef.current) {
+      pendingSaveRef.current = {
+        annotations: annotationsStateRef.current,
+        sideSheets: sideSheetsStateRef.current,
+      };
+      await flushQuietSaveNow();
+      onLibraryChangedRef.current();
+    }
+    if (document.fullscreenElement) {
+      try {
+        await document.exitFullscreen();
+      } catch {
+        // Safe cleanup
+      }
+    }
+    onClose();
+  };
+
+  const cyclePalmRejection = () => {
+    const order: PalmRejectionMode[] = ['auto', 'stylus-only', 'off'];
+    const nextMode = order[(order.indexOf(stylusPrefs.palmRejection) + 1) % order.length];
+    onUpdateStylusPrefs({ palmRejection: nextMode });
   };
 
   const activeColor = tool === 'highlighter' ? highlightColor : penColor;
   const activePalette = tool === 'highlighter' ? HIGHLIGHT_COLORS : PEN_COLORS;
   const mergeableSiblings = siblingPdfs.filter((s) => s.id !== documentId);
+  const displayedZoomPct = Math.round(zoom * 100);
 
   const scrollToPage = (idx: number) => {
     setCurrentPage(idx);
@@ -711,391 +1365,588 @@ export function PdfStudioModal({
 
   return (
     <div
+      ref={studioRootRef}
       role="dialog"
       aria-modal="true"
       aria-label="Estúdio PDF com caneta digital"
       className="fixed inset-0 z-50 bg-[var(--bg)] text-[var(--ink)] flex flex-col"
     >
-      {/* Top Studio Header Bar */}
-      <header className="shrink-0 h-14 px-4 border-b border-[var(--border)] bg-[var(--surface)] flex items-center justify-between gap-3">
-        {/* Left: Back + Editable Title + Live Save Status */}
-        <div className="flex items-center gap-3 min-w-0">
-          <button
-            type="button"
-            onClick={async () => {
-              if (saveTimerRef.current) {
-                window.clearTimeout(saveTimerRef.current);
-                await updatePdfDocumentInPlace(documentId, {
-                  name: docName,
-                  annotations,
-                });
-                onLibraryChanged();
-              }
-              onClose();
-            }}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)] transition-colors whitespace-nowrap shrink-0"
-          >
-            <ArrowLeft className="w-4 h-4" />
-            Material
-          </button>
-
-          <span className="text-[var(--border-strong)]" aria-hidden="true">
-            /
-          </span>
-
-          <span className="hidden sm:inline text-xs font-mono-num text-[var(--ink-3)] shrink-0">
-            {disciplineCode}
-          </span>
-
-          <input
-            type="text"
-            value={docName}
-            onChange={(e) => setDocName(e.target.value)}
-            onBlur={handleRenameBlur}
-            aria-label="Nome do documento PDF"
-            className="min-w-0 max-w-[240px] sm:max-w-[320px] text-sm font-medium bg-transparent text-[var(--ink)] px-1.5 py-0.5 rounded border border-transparent hover:border-[var(--border)] focus:border-[var(--accent)] focus:outline-none truncate"
-          />
-
-          <span className="hidden md:inline text-xs text-[var(--ink-3)] whitespace-nowrap shrink-0 tabular-nums">
-            {saveStatus === 'saving'
-              ? 'A guardar…'
-              : statusMessage ?? (record ? `Guardado · v${record.versions.length}` : '')}
-          </span>
-        </div>
-
-        {/* Right: Undo/Redo, Zoom, Panels, Save Version, Export */}
-        <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            disabled={!canUndo}
-            onClick={handleUndo}
-            title="Desfazer (Ctrl+Z)"
-            className="p-1.5 rounded-lg text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)] disabled:opacity-35"
-          >
-            <Undo2 className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            disabled={!canRedo}
-            onClick={handleRedo}
-            title="Refazer (Ctrl+Shift+Z)"
-            className="p-1.5 rounded-lg text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)] disabled:opacity-35"
-          >
-            <Redo2 className="w-4 h-4" />
-          </button>
-
-          {record && (
-            <div className="flex items-center gap-0.5 ml-1 pl-1.5 border-l border-[var(--border)]">
-              <button
-                type="button"
-                disabled={currentPage <= 0}
-                onClick={() => scrollToPage(Math.max(0, currentPage - 1))}
-                aria-label="Página anterior"
-                title="Página anterior"
-                className="p-1 rounded text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)] disabled:opacity-30"
-              >
-                <ChevronLeft className="w-3.5 h-3.5" />
-              </button>
-              <span className="px-1 font-mono-num text-xs text-[var(--ink-2)] tabular-nums whitespace-nowrap">
-                {currentPage + 1}/{record.pageCount}
-              </span>
-              <button
-                type="button"
-                disabled={currentPage >= record.pageCount - 1}
-                onClick={() => scrollToPage(Math.min(record.pageCount - 1, currentPage + 1))}
-                aria-label="Página seguinte"
-                title="Página seguinte"
-                className="p-1 rounded text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)] disabled:opacity-30"
-              >
-                <ChevronRight className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          )}
-
-          <div className="hidden sm:flex items-center gap-0.5 mx-1 border-x border-[var(--border)] px-1.5">
+      {/* Top Studio Header Bar (hidden in Fullscreen so the entire PDF fills 100% of screen) */}
+      {!isFullscreen && (
+        <header className="shrink-0 h-14 px-4 border-b border-[var(--border)] bg-[var(--surface)] flex items-center justify-between gap-3">
+          {/* Left: Back + Editable Title + Live Save Status */}
+          <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
-              onClick={() => setZoom((z) => Math.max(0.6, Number((z - 0.15).toFixed(2))))}
-              aria-label="Reduzir zoom"
-              className="p-1 rounded text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)]"
+              onClick={handleCloseStudio}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)] transition-colors whitespace-nowrap shrink-0"
             >
-              <ZoomOut className="w-3.5 h-3.5" />
+              <ArrowLeft className="w-4 h-4" />
+              Material
             </button>
-            <button
-              type="button"
-              onClick={() => setZoom(1)}
-              className="px-1.5 py-0.5 font-mono-num text-xs text-[var(--ink-2)] hover:text-[var(--ink)]"
-            >
-              {Math.round(zoom * 100)}%
-            </button>
-            <button
-              type="button"
-              onClick={() => setZoom((z) => Math.min(2.2, Number((z + 0.15).toFixed(2))))}
-              aria-label="Aumentar zoom"
-              className="p-1 rounded text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)]"
-            >
-              <ZoomIn className="w-3.5 h-3.5" />
-            </button>
+
+            <span className="text-[var(--border-strong)]" aria-hidden="true">
+              /
+            </span>
+
+            <span className="hidden sm:inline text-xs font-mono-num text-[var(--ink-3)] shrink-0">
+              {disciplineCode}
+            </span>
+
+            <input
+              type="text"
+              value={docName}
+              onChange={(e) => setDocName(e.target.value)}
+              onBlur={handleRenameBlur}
+              aria-label="Nome do documento PDF"
+              className="min-w-0 max-w-[200px] sm:max-w-[280px] text-sm font-medium bg-transparent text-[var(--ink)] px-1.5 py-0.5 rounded border border-transparent hover:border-[var(--border)] focus:border-[var(--accent)] focus:outline-none truncate"
+            />
+
+            <span className="hidden lg:inline text-xs text-[var(--ink-3)] whitespace-nowrap shrink-0 tabular-nums">
+              {saveStatus === 'saving'
+                ? 'A guardar…'
+                : statusMessage ?? (record ? `Guardado · v${record.versions.length}` : '')}
+            </span>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setFocusCanvas((v) => !v)}
-            title={focusCanvas ? 'Sair do modo foco' : 'Modo foco (tela limpa)'}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
-              focusCanvas
-                ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                : 'text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)]'
-            }`}
-          >
-            {focusCanvas ? (
-              <Minimize2 className="w-3.5 h-3.5" />
-            ) : (
-              <Maximize2 className="w-3.5 h-3.5" />
+          {/* Right: Undo/Redo, Page Nav, Zoom, Tela limpa, Tela cheia, Panels, Export */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              disabled={!canUndo}
+              onClick={handleUndo}
+              title="Desfazer (Ctrl+Z)"
+              className="p-1.5 rounded-lg text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)] disabled:opacity-35"
+            >
+              <Undo2 className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              disabled={!canRedo}
+              onClick={handleRedo}
+              title="Refazer (Ctrl+Shift+Z)"
+              className="p-1.5 rounded-lg text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)] disabled:opacity-35"
+            >
+              <Redo2 className="w-4 h-4" />
+            </button>
+
+            {record && (
+              <div className="flex items-center gap-0.5 ml-1 pl-1.5 border-l border-[var(--border)]">
+                <button
+                  type="button"
+                  disabled={currentPage <= 0}
+                  onClick={() => scrollToPage(Math.max(0, currentPage - 1))}
+                  aria-label="Página anterior"
+                  title="Página anterior"
+                  className="p-1 rounded text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)] disabled:opacity-30"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </button>
+                <span className="px-1 font-mono-num text-xs text-[var(--ink-2)] tabular-nums whitespace-nowrap">
+                  {currentPage + 1}/{record.pageCount}
+                </span>
+                <button
+                  type="button"
+                  disabled={currentPage >= record.pageCount - 1}
+                  onClick={() => scrollToPage(Math.min(record.pageCount - 1, currentPage + 1))}
+                  aria-label="Página seguinte"
+                  title="Página seguinte"
+                  className="p-1 rounded text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)] disabled:opacity-30"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
             )}
-            <span className="hidden md:inline">{focusCanvas ? 'Sair foco' : 'Tela limpa'}</span>
-          </button>
 
-          {!focusCanvas && (
-            <>
+            <div className="hidden sm:flex items-center gap-0.5 mx-1 border-x border-[var(--border)] px-1.5">
               <button
                 type="button"
-                onClick={() => setShowThumbnails((v) => !v)}
-                title="Organizar páginas"
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
-                  showThumbnails
-                    ? 'bg-[var(--surface-subtle)] text-[var(--ink)]'
-                    : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
-                }`}
+                onClick={() => setZoom((z) => clampZoom(z - 0.15))}
+                aria-label="Reduzir zoom"
+                className="p-1 rounded text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)]"
               >
-                <PanelLeft className="w-3.5 h-3.5" />
-                <span className="hidden md:inline">Páginas</span>
+                <ZoomOut className="w-3.5 h-3.5" />
               </button>
-
+              <button
+                ref={headerZoomLabelRef}
+                type="button"
+                onClick={() => setZoom(1)}
+                title="Repor zoom (100%)"
+                className="px-1.5 py-0.5 font-mono-num text-xs text-[var(--ink-2)] hover:text-[var(--ink)]"
+              >
+                {displayedZoomPct}%
+              </button>
               <button
                 type="button"
-                onClick={() => setShowVersions((v) => !v)}
-                title="Histórico de versões"
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
-                  showVersions
-                    ? 'bg-[var(--surface-subtle)] text-[var(--ink)]'
-                    : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
-                }`}
+                onClick={() => setZoom((z) => clampZoom(z + 0.15))}
+                aria-label="Aumentar zoom"
+                className="p-1 rounded text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)]"
               >
-                <History className="w-3.5 h-3.5" />
-                <span className="hidden md:inline">Versões</span>
+                <ZoomIn className="w-3.5 h-3.5" />
               </button>
+            </div>
 
-              <button
-                type="button"
-                disabled={busyOp}
-                onClick={handleSaveVersionSnapshot}
-                className="hidden lg:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[var(--border)] text-xs font-medium text-[var(--ink)] hover:border-[var(--border-strong)] transition-colors whitespace-nowrap"
-              >
-                <Check className="w-3.5 h-3.5" />
-                Guardar versão
-              </button>
-            </>
-          )}
+            <button
+              type="button"
+              onClick={() => setFocusCanvas((v) => !v)}
+              title={
+                focusCanvas
+                  ? 'Sair da tela limpa'
+                  : 'Modo tela limpa (oculta painéis e ativa pinça com 2 dedos para zoom)'
+              }
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                focusCanvas
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)]'
+              }`}
+            >
+              {focusCanvas ? (
+                <Minimize2 className="w-3.5 h-3.5" />
+              ) : (
+                <Maximize2 className="w-3.5 h-3.5" />
+              )}
+              <span className="hidden md:inline">{focusCanvas ? 'Sair limpa' : 'Tela limpa'}</span>
+            </button>
 
-          <button
-            type="button"
-            disabled={busyOp}
-            onClick={handleExportPdf}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--ink)] text-[var(--surface)] text-xs font-medium hover:opacity-90 transition-opacity whitespace-nowrap"
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              title="Tela cheia do PDF inteiro (com pinça de zoom e barra flutuante)"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)] transition-colors whitespace-nowrap"
+            >
+              <Expand className="w-3.5 h-3.5" />
+              <span className="hidden xl:inline">Tela cheia</span>
+            </button>
+
+            {!focusCanvas && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setShowThumbnails((v) => !v)}
+                  title="Organizar páginas"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                    showThumbnails
+                      ? 'bg-[var(--surface-subtle)] text-[var(--ink)]'
+                      : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  <PanelLeft className="w-3.5 h-3.5" />
+                  <span className="hidden md:inline">Páginas</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowVersions((v) => !v)}
+                  title="Histórico de versões"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                    showVersions
+                      ? 'bg-[var(--surface-subtle)] text-[var(--ink)]'
+                      : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  <History className="w-3.5 h-3.5" />
+                  <span className="hidden md:inline">Versões</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={busyOp}
+                  onClick={handleSaveVersionSnapshot}
+                  className="hidden lg:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[var(--border)] text-xs font-medium text-[var(--ink)] hover:border-[var(--border-strong)] transition-colors whitespace-nowrap"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  Guardar versão
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              disabled={busyOp}
+              onClick={handleExportPdf}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--ink)] text-[var(--surface)] text-xs font-medium hover:opacity-90 transition-opacity whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Exportar
+            </button>
+          </div>
+        </header>
+      )}
+
+      {/* Phase 3: Digital Stylus & Annotation Toolbar (hidden in Fullscreen — replaced by compact floating bar) */}
+      {!isFullscreen && (
+        <div className="shrink-0 px-4 py-2 border-b border-[var(--border)] bg-[var(--bg)] flex flex-wrap items-center justify-between gap-3">
+          {/* Primary tools */}
+          <div
+            role="toolbar"
+            aria-label="Ferramentas de anotação"
+            className="inline-flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-[var(--surface)] border border-[var(--border)]"
           >
-            <Download className="w-3.5 h-3.5" />
-            Exportar
-          </button>
-        </div>
-      </header>
+            {(
+              [
+                { id: 'select', label: 'Mover', icon: MousePointer2 },
+                { id: 'pen', label: 'Caneta', icon: PenTool },
+                { id: 'highlighter', label: 'Marcador', icon: Highlighter },
+                { id: 'text', label: 'Texto', icon: Type },
+                { id: 'shape', label: 'Formas', icon: Square },
+                { id: 'note', label: 'Nota', icon: MessageSquare },
+                { id: 'eraser', label: 'Borracha', icon: Eraser },
+              ] as const
+            ).map((item) => {
+              const Icon = item.icon;
+              const active = tool === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setTool(item.id)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                    active
+                      ? 'bg-[var(--ink)] text-[var(--surface)]'
+                      : 'text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)]'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
 
-      {/* Phase 3: Digital Stylus & Annotation Toolbar */}
-      <div className="shrink-0 px-4 py-2 border-b border-[var(--border)] bg-[var(--bg)] flex flex-wrap items-center justify-between gap-3">
-        {/* Primary tools */}
-        <div
-          role="toolbar"
-          aria-label="Ferramentas de anotação"
-          className="inline-flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-[var(--surface)] border border-[var(--border)]"
-        >
-          {(
-            [
-              { id: 'select', label: 'Mover', icon: MousePointer2 },
-              { id: 'pen', label: 'Caneta', icon: PenTool },
-              { id: 'highlighter', label: 'Marcador', icon: Highlighter },
-              { id: 'text', label: 'Texto', icon: Type },
-              { id: 'shape', label: 'Formas', icon: Square },
-              { id: 'note', label: 'Nota', icon: MessageSquare },
-              { id: 'eraser', label: 'Borracha', icon: Eraser },
-            ] as const
-          ).map((item) => {
-            const Icon = item.icon;
-            const active = tool === item.id;
-            return (
+          {/* Contextual styling controls + Side Sheet + Palm Rejection */}
+          <div className="flex flex-wrap items-center gap-2.5">
+            {tool === 'shape' && (
+              <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg border border-[var(--border)] bg-[var(--surface)]">
+                {(
+                  [
+                    { id: 'rect', icon: Square, label: 'Retângulo' },
+                    { id: 'ellipse', icon: Circle, label: 'Elipse' },
+                    { id: 'line', icon: Minus, label: 'Linha' },
+                    { id: 'arrow', icon: MoveUpRight, label: 'Seta' },
+                  ] as const
+                ).map((sh) => {
+                  const Icon = sh.icon;
+                  const active = shapeKind === sh.id;
+                  return (
+                    <button
+                      key={sh.id}
+                      type="button"
+                      onClick={() => setShapeKind(sh.id)}
+                      title={sh.label}
+                      className={`p-1.5 rounded-md transition-colors ${
+                        active
+                          ? 'bg-[var(--surface-subtle)] text-[var(--ink)]'
+                          : 'text-[var(--ink-3)] hover:text-[var(--ink)]'
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5" />
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {(tool === 'pen' || tool === 'highlighter' || tool === 'text' || tool === 'shape') && (
+              <div className="flex items-center gap-1.5" role="group" aria-label="Cor">
+                {activePalette.map((swatch) => {
+                  const selected = activeColor === swatch.hex;
+                  return (
+                    <button
+                      key={swatch.id}
+                      type="button"
+                      title={swatch.label}
+                      aria-label={swatch.label}
+                      onClick={() =>
+                        tool === 'highlighter'
+                          ? setHighlightColor(swatch.hex)
+                          : setPenColor(swatch.hex)
+                      }
+                      className={`w-5 h-5 rounded-full border transition-transform ${
+                        selected
+                          ? 'scale-110 ring-2 ring-[var(--accent)] ring-offset-1 ring-offset-[var(--bg)] border-transparent'
+                          : 'border-black/15 hover:scale-105'
+                      }`}
+                      style={{ backgroundColor: swatch.hex }}
+                    />
+                  );
+                })}
+              </div>
+            )}
+
+            {(tool === 'pen' || tool === 'highlighter' || tool === 'shape') && (
+              <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg border border-[var(--border)] bg-[var(--surface)]">
+                {[
+                  { label: 'Fino', value: 1.5 },
+                  { label: 'Médio', value: 2.4 },
+                  { label: 'Grosso', value: 4.2 },
+                ].map((opt) => (
+                  <button
+                    key={opt.label}
+                    type="button"
+                    onClick={() => setStrokeWidth(opt.value)}
+                    className={`px-2 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+                      strokeWidth === opt.value
+                        ? 'bg-[var(--surface-subtle)] text-[var(--ink)]'
+                        : 'text-[var(--ink-3)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {tool === 'text' && (
+              <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg border border-[var(--border)] bg-[var(--surface)]">
+                {[13, 16, 22].map((sz) => (
+                  <button
+                    key={sz}
+                    type="button"
+                    onClick={() => setFontSize(sz)}
+                    className={`px-2 py-1 rounded-md font-mono-num text-[11px] font-medium transition-colors whitespace-nowrap ${
+                      fontSize === sz
+                        ? 'bg-[var(--surface-subtle)] text-[var(--ink)]'
+                        : 'text-[var(--ink-3)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    {sz}px
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {tool === 'pen' && (
               <button
-                key={item.id}
                 type="button"
-                onClick={() => setTool(item.id)}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
-                  active
-                    ? 'bg-[var(--ink)] text-[var(--surface)]'
+                onClick={() => setAutoShape((v) => !v)}
+                title="Segurar a caneta no fim do traço para ajustar automaticamente em linha, retângulo ou elipse"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
+                  autoShape
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                    : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink-2)] hover:text-[var(--ink)]'
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span className="hidden lg:inline">Auto-forma</span>
+              </button>
+            )}
+
+            {/* Side-by-Side Writable Sheet Toggle (write beside the enunciado without inserting pages above/below) */}
+            <div className="inline-flex items-center rounded-lg border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setShowSideSheet((v) => !v)}
+                title="Abrir folha de rascunho ao lado de cada página do PDF para resolver exercícios junto ao enunciado"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                  showSideSheet
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
                     : 'text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)]'
                 }`}
               >
-                <Icon className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">{item.label}</span>
+                <Columns2 className="w-3.5 h-3.5" />
+                Folha ao lado
               </button>
-            );
-          })}
-        </div>
+              {showSideSheet && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSideSheetPosition((pos) => (pos === 'right' ? 'left' : 'right'))
+                  }
+                  title={
+                    sideSheetPosition === 'right'
+                      ? 'Mover folha para a esquerda do PDF'
+                      : 'Mover folha para a direita do PDF'
+                  }
+                  className="px-2 py-1.5 border-l border-[var(--border)] text-[var(--ink-3)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)] transition-colors"
+                >
+                  <ArrowLeftRight className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
 
-        {/* Contextual styling controls (shape kind, color, width/size, palm rejection) */}
-        <div className="flex flex-wrap items-center gap-3">
-          {tool === 'shape' && (
-            <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg border border-[var(--border)] bg-[var(--surface)]">
+            {/* Palm rejection toggle synced with Configurações (auto / stylus-only / off) */}
+            <button
+              type="button"
+              onClick={cyclePalmRejection}
+              title="Alternar rejeição de palma: Automática, Só caneta (1 dedo desliza, caneta escreve), ou Caneta + toque"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
+                stylusPrefs.palmRejection !== 'off'
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink-2)] hover:text-[var(--ink)]'
+              }`}
+            >
+              <Hand className="w-3.5 h-3.5" />
+              {stylusPrefs.palmRejection === 'auto'
+                ? 'Palma auto'
+                : stylusPrefs.palmRejection === 'stylus-only'
+                ? 'Só caneta'
+                : 'Caneta + toque'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Floating Compact Bar in Full-Screen Mode (entire PDF fills 100% of screen) */}
+      {isFullscreen && (
+        <div className="fixed top-3 left-1/2 -translate-x-1/2 z-50 flex items-center gap-1.5 max-w-[96vw]">
+          {fullscreenToolbarVisible ? (
+            <div className="flex flex-wrap items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)]/95 backdrop-blur-md shadow-md">
               {(
                 [
-                  { id: 'rect', icon: Square, label: 'Retângulo' },
-                  { id: 'ellipse', icon: Circle, label: 'Elipse' },
-                  { id: 'line', icon: Minus, label: 'Linha' },
-                  { id: 'arrow', icon: MoveUpRight, label: 'Seta' },
+                  { id: 'select', icon: MousePointer2, label: 'Mover' },
+                  { id: 'pen', icon: PenTool, label: 'Caneta' },
+                  { id: 'highlighter', icon: Highlighter, label: 'Marcador' },
+                  { id: 'eraser', icon: Eraser, label: 'Borracha' },
                 ] as const
-              ).map((sh) => {
-                const Icon = sh.icon;
-                const active = shapeKind === sh.id;
+              ).map((item) => {
+                const Icon = item.icon;
+                const active = tool === item.id;
                 return (
                   <button
-                    key={sh.id}
+                    key={item.id}
                     type="button"
-                    onClick={() => setShapeKind(sh.id)}
-                    title={sh.label}
-                    className={`p-1.5 rounded-md transition-colors ${
+                    onClick={() => setTool(item.id)}
+                    title={item.label}
+                    className={`p-1.5 rounded-lg transition-colors ${
                       active
-                        ? 'bg-[var(--surface-subtle)] text-[var(--ink)]'
-                        : 'text-[var(--ink-3)] hover:text-[var(--ink)]'
+                        ? 'bg-[var(--ink)] text-[var(--surface)]'
+                        : 'text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)]'
                     }`}
                   >
                     <Icon className="w-3.5 h-3.5" />
                   </button>
                 );
               })}
+
+              {(tool === 'pen' || tool === 'highlighter') && (
+                <div className="flex items-center gap-1 px-1.5 border-x border-[var(--border)]">
+                  {activePalette.map((swatch) => (
+                    <button
+                      key={swatch.id}
+                      type="button"
+                      title={swatch.label}
+                      onClick={() =>
+                        tool === 'highlighter'
+                          ? setHighlightColor(swatch.hex)
+                          : setPenColor(swatch.hex)
+                      }
+                      className={`w-4 h-4 rounded-full border transition-transform ${
+                        activeColor === swatch.hex
+                          ? 'scale-115 ring-2 ring-[var(--accent)] border-transparent'
+                          : 'border-black/15'
+                      }`}
+                      style={{ backgroundColor: swatch.hex }}
+                    />
+                  ))}
+                </div>
+              )}
+
+              <button
+                type="button"
+                disabled={!canUndo}
+                onClick={handleUndo}
+                title="Desfazer"
+                className="p-1.5 rounded-lg text-[var(--ink-2)] hover:text-[var(--ink)] disabled:opacity-30"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={!canRedo}
+                onClick={handleRedo}
+                title="Refazer"
+                className="p-1.5 rounded-lg text-[var(--ink-2)] hover:text-[var(--ink)] disabled:opacity-30"
+              >
+                <Redo2 className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowSideSheet((v) => !v)}
+                title="Folha ao lado do enunciado"
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                  showSideSheet
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                    : 'text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)]'
+                }`}
+              >
+                <Columns2 className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Folha ao lado</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={cyclePalmRejection}
+                title="Modo de rejeição de palma"
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                  stylusPrefs.palmRejection !== 'off'
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                    : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
+                }`}
+              >
+                <Hand className="w-3.5 h-3.5" />
+                <span className="hidden md:inline">
+                  {stylusPrefs.palmRejection === 'auto'
+                    ? 'Palma auto'
+                    : stylusPrefs.palmRejection === 'stylus-only'
+                    ? 'Só caneta'
+                    : 'Toque'}
+                </span>
+              </button>
+
+              <span
+                ref={fsZoomLabelRef}
+                className="font-mono-num text-[11px] text-[var(--ink-3)] px-1 tabular-nums"
+              >
+                {displayedZoomPct}%
+              </span>
+
+              <button
+                type="button"
+                onClick={() => setFullscreenToolbarVisible(false)}
+                title="Ocultar barra flutuante"
+                className="px-1.5 py-1 rounded-lg text-[11px] text-[var(--ink-3)] hover:text-[var(--ink)]"
+              >
+                Ocultar
+              </button>
+
+              <button
+                type="button"
+                onClick={exitFullscreen}
+                title="Sair de tela cheia (Esc)"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[var(--ink)] text-[var(--surface)] text-xs font-medium hover:opacity-90 whitespace-nowrap"
+              >
+                <Shrink className="w-3.5 h-3.5" />
+                Sair
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-[var(--border)] bg-[var(--surface)]/90 backdrop-blur-md shadow-sm">
+              <button
+                type="button"
+                onClick={() => setFullscreenToolbarVisible(true)}
+                className="text-xs font-medium text-[var(--ink-2)] hover:text-[var(--ink)] px-1"
+              >
+                Ferramentas
+              </button>
+              <span className="text-[var(--border-strong)]">·</span>
+              <button
+                type="button"
+                onClick={exitFullscreen}
+                className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent)] hover:underline px-1"
+              >
+                <Shrink className="w-3 h-3" />
+                Sair
+              </button>
             </div>
           )}
-
-          {(tool === 'pen' || tool === 'highlighter' || tool === 'text' || tool === 'shape') && (
-            <div className="flex items-center gap-1.5" role="group" aria-label="Cor">
-              {activePalette.map((swatch) => {
-                const selected = activeColor === swatch.hex;
-                return (
-                  <button
-                    key={swatch.id}
-                    type="button"
-                    title={swatch.label}
-                    aria-label={swatch.label}
-                    onClick={() =>
-                      tool === 'highlighter'
-                        ? setHighlightColor(swatch.hex)
-                        : setPenColor(swatch.hex)
-                    }
-                    className={`w-5 h-5 rounded-full border transition-transform ${
-                      selected
-                        ? 'scale-110 ring-2 ring-[var(--accent)] ring-offset-1 ring-offset-[var(--bg)] border-transparent'
-                        : 'border-black/15 hover:scale-105'
-                    }`}
-                    style={{ backgroundColor: swatch.hex }}
-                  />
-                );
-              })}
-            </div>
-          )}
-
-          {(tool === 'pen' || tool === 'highlighter' || tool === 'shape') && (
-            <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg border border-[var(--border)] bg-[var(--surface)]">
-              {[
-                { label: 'Fino', value: 1.6 },
-                { label: 'Médio', value: 2.8 },
-                { label: 'Grosso', value: 4.5 },
-              ].map((opt) => (
-                <button
-                  key={opt.label}
-                  type="button"
-                  onClick={() => setStrokeWidth(opt.value)}
-                  className={`px-2 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
-                    strokeWidth === opt.value
-                      ? 'bg-[var(--surface-subtle)] text-[var(--ink)]'
-                      : 'text-[var(--ink-3)] hover:text-[var(--ink)]'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-          )}
-
-          {tool === 'text' && (
-            <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg border border-[var(--border)] bg-[var(--surface)]">
-              {[13, 16, 22].map((sz) => (
-                <button
-                  key={sz}
-                  type="button"
-                  onClick={() => setFontSize(sz)}
-                  className={`px-2 py-1 rounded-md font-mono-num text-[11px] font-medium transition-colors whitespace-nowrap ${
-                    fontSize === sz
-                      ? 'bg-[var(--surface-subtle)] text-[var(--ink)]'
-                      : 'text-[var(--ink-3)] hover:text-[var(--ink)]'
-                  }`}
-                >
-                  {sz}px
-                </button>
-              ))}
-            </div>
-          )}
-
-          {tool === 'pen' && (
-            <button
-              type="button"
-              onClick={() => setAutoShape((v) => !v)}
-              title="Segurar a caneta no fim do traço para ajustar automaticamente em linha, retângulo ou elipse"
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
-                autoShape
-                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
-                  : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink-2)] hover:text-[var(--ink)]'
-              }`}
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              Auto-forma
-            </button>
-          )}
-
-          {/* Palm rejection toggle synced with Configurações (auto / stylus-only / off) */}
-          <button
-            type="button"
-            onClick={() => {
-              const order: PalmRejectionMode[] = ['auto', 'stylus-only', 'off'];
-              const nextMode = order[(order.indexOf(stylusPrefs.palmRejection) + 1) % order.length];
-              onUpdateStylusPrefs({ palmRejection: nextMode });
-            }}
-            title="Alternar rejeição de palma: Automática (bloqueia toque ao usar caneta), Só caneta, ou Caneta + toque"
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
-              stylusPrefs.palmRejection !== 'off'
-                ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
-                : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink-2)] hover:text-[var(--ink)]'
-            }`}
-          >
-            <Hand className="w-3.5 h-3.5" />
-            {stylusPrefs.palmRejection === 'auto'
-              ? 'Palma auto'
-              : stylusPrefs.palmRejection === 'stylus-only'
-              ? 'Só caneta'
-              : 'Caneta + toque'}
-          </button>
         </div>
-      </div>
+      )}
 
       {/* Main 3-Pane Workspace */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Phase 2: Left Page Organizer Sidebar */}
-        {!focusCanvas && showThumbnails && record && pdfDoc && (
+        {!focusCanvas && !isFullscreen && showThumbnails && record && pdfDoc && (
           <aside
             aria-label="Organizador de páginas"
             className="w-56 shrink-0 border-r border-[var(--border)] bg-[var(--surface)]/70 flex flex-col"
@@ -1202,7 +2053,7 @@ export function PdfStudioModal({
             <div className="flex-1 overflow-y-auto p-3 space-y-3">
               {Array.from({ length: record.pageCount }, (_, idx) => (
                 <PdfThumbnailItem
-                  key={`${record.updatedAt}-${idx}`}
+                  key={`${structureVersion}-${idx}`}
                   pdfDoc={pdfDoc}
                   pageIndex={idx}
                   totalPages={record.pageCount}
@@ -1230,8 +2081,16 @@ export function PdfStudioModal({
           </aside>
         )}
 
-        {/* Center: Scrollable Multi-Page Document Canvas */}
-        <div className="flex-1 min-w-0 overflow-auto p-6 sm:p-10 space-y-12 bg-[var(--surface-subtle)]/40">
+        {/* Center: Scrollable Multi-Page Document Canvas (+ Optional Side-by-Side Writable Sheet) */}
+        <div
+          ref={canvasScrollRef}
+          className={`flex-1 min-w-0 overflow-auto bg-[var(--surface-subtle)]/40 ${
+            isFullscreen ? 'px-4 py-14 sm:px-8 sm:py-16' : 'p-6 sm:p-10'
+          }`}
+          style={{
+            touchAction: focusCanvas ? 'none' : 'pan-x pan-y',
+          }}
+        >
           {loading ? (
             <div className="h-full flex items-center justify-center text-sm text-[var(--ink-3)]">
               A abrir documento PDF…
@@ -1241,39 +2100,89 @@ export function PdfStudioModal({
               <p>{error ?? 'Não foi possível carregar o PDF.'}</p>
               <button
                 type="button"
-                onClick={onClose}
+                onClick={handleCloseStudio}
                 className="text-xs font-medium text-[var(--accent)] hover:underline"
               >
                 Voltar ao Material
               </button>
             </div>
           ) : (
-            Array.from({ length: record.pageCount }, (_, idx) => (
-              <PdfPageCanvas
-                key={`${record.id}-${idx}-${record.pageCount}`}
-                pdfDoc={pdfDoc}
-                pageIndex={idx}
-                zoom={zoom}
-                tool={tool}
-                shapeKind={shapeKind}
-                color={activeColor}
-                strokeWidth={strokeWidth}
-                fontSize={fontSize}
-                stylusPrefs={stylusPrefs}
-                autoShape={autoShape}
-                annotations={annotations[String(idx)] ?? emptyPageAnnotations()}
-                onChangeAnnotations={(nextPageAnn, commitHistory) =>
-                  handlePageAnnotationsChange(idx, nextPageAnn, commitHistory)
-                }
-                onVisible={setCurrentPage}
-                onDrawingStateChange={handleDrawingStateChange}
-              />
-            ))
+            <div
+              ref={canvasInnerRef}
+              className="flex flex-col items-center gap-14 min-w-max mx-auto pb-12"
+            >
+              {Array.from({ length: record.pageCount }, (_, idx) => {
+                const dims = pageDimsMap[idx] ?? {
+                  width: Math.round(760 * zoom),
+                  height: Math.round(1075 * zoom),
+                };
+                const pageSideSheets = sideSheets[String(idx)] ?? EMPTY_SIDE_SHEETS;
+                const sideWidth = Math.round(dims.width * 0.86);
+
+                const pdfNode = (
+                  <PdfPageCanvas
+                    key={`pdf-${record.id}-${structureVersion}-${idx}`}
+                    pdfDoc={pdfDoc}
+                    pageIndex={idx}
+                    zoom={zoom}
+                    tool={tool}
+                    shapeKind={shapeKind}
+                    color={activeColor}
+                    strokeWidth={strokeWidth}
+                    fontSize={fontSize}
+                    stylusPrefs={stylusPrefs}
+                    autoShape={autoShape}
+                    annotations={annotations[String(idx)] ?? EMPTY_PAGE_ANN}
+                    onChangePageAnnotations={handlePageAnnotationsChange}
+                    onVisible={setCurrentPage}
+                    onDrawingStateChange={handleDrawingStateChange}
+                    onPageDimsChange={handlePageDimsChange}
+                    pinchAbortSignal={pinchAbortSignal}
+                  />
+                );
+
+                const sideNode = showSideSheet ? (
+                  <SideSheetCanvas
+                    key={`side-${record.id}-${structureVersion}-${idx}`}
+                    pageIndex={idx}
+                    width={sideWidth}
+                    height={dims.height}
+                    sheets={pageSideSheets}
+                    tool={tool}
+                    shapeKind={shapeKind}
+                    color={activeColor}
+                    strokeWidth={strokeWidth}
+                    fontSize={fontSize}
+                    stylusPrefs={stylusPrefs}
+                    autoShape={autoShape}
+                    onChangeSideSheet={handleSideSheetAnnotationsChange}
+                    onChangeTemplate={handleSideSheetTemplateChange}
+                    onAddSideSheet={handleAddSideSheet}
+                    onRemoveOrClearSideSheet={handleRemoveOrClearSideSheet}
+                    onDrawingStateChange={handleDrawingStateChange}
+                    pinchAbortSignal={pinchAbortSignal}
+                  />
+                ) : null;
+
+                return (
+                  <div
+                    key={`row-${record.id}-${structureVersion}-${idx}`}
+                    className={`flex items-start justify-center gap-6 ${
+                      showSideSheet ? 'pt-7' : ''
+                    }`}
+                  >
+                    {sideSheetPosition === 'left' && sideNode}
+                    {pdfNode}
+                    {sideSheetPosition === 'right' && sideNode}
+                  </div>
+                );
+              })}
+            </div>
           )}
         </div>
 
         {/* Phase 4: Right Version History Drawer */}
-        {!focusCanvas && showVersions && record && (
+        {!focusCanvas && !isFullscreen && showVersions && record && (
           <aside
             aria-label="Histórico de versões"
             className="w-72 shrink-0 border-l border-[var(--border)] bg-[var(--surface)] flex flex-col"

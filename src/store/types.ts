@@ -155,6 +155,24 @@ export interface AcademicState {
   dream: DreamGoal;
 }
 
+export type StylusStrokeMode = 'uniform' | 'pressure';
+
+export type StylusSmoothing = 'off' | 'soft' | 'firm';
+
+export type PalmRejectionMode = 'auto' | 'stylus-only' | 'off';
+
+export interface StylusPreferences {
+  strokeMode: StylusStrokeMode;
+  smoothing: StylusSmoothing;
+  lowLatency: boolean;
+  delegatedInk: boolean;
+  prediction: boolean;
+  palmRejection: PalmRejectionMode;
+  penEraserButton: boolean;
+  offsetX: number; // -12..12 CSS px parallax calibration
+  offsetY: number; // -12..12 CSS px parallax calibration
+}
+
 /**
  * Strictly local visual/ephemeral preferences.
  * Never mixed into academic data or sync payloads.
@@ -166,6 +184,7 @@ export interface UiPreferences {
   soundEnabled: boolean;
   primeTimeWindow: PrimeTimeWindow;
   primeTimeBlocks: PrimeTimeBlock[];
+  stylus: StylusPreferences;
 }
 
 /**

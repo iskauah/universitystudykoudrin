@@ -6,6 +6,7 @@ import { SectionId } from './store/types';
 import { Sidebar } from './components/Sidebar';
 import { ThemeStrip } from './components/ThemeStrip';
 import { NewTaskModal, TaskModalPreset } from './components/NewTaskModal';
+import { OfflineIndicator } from './components/PWAInstallButton';
 import { TodayView } from './views/TodayView';
 import { PlanView } from './views/PlanView';
 import { MaterialView } from './views/MaterialView';
@@ -285,6 +286,8 @@ export function App() {
         store={store}
         preset={taskPreset}
       />
+
+      <OfflineIndicator />
     </div>
   );
 }

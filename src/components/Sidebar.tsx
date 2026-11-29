@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { SectionId } from '../store/types';
 import { FocusTimerState } from '../store/useCadernoStore';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface SidebarProps {
   activeSection: SectionId;
@@ -193,6 +194,8 @@ export function Sidebar({
               );
             })}
           </div>
+
+          <PWAInstallButton variant="compact" />
         </div>
       </nav>
     </div>

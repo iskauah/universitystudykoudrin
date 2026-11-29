@@ -3,7 +3,10 @@ import { Download, Plus, RotateCcw, Trash2, Upload, Volume2, VolumeX, X } from '
 import { CadernoStore } from '../store/useCadernoStore';
 import { formatPrimeTimeRange, getActivePrimeTimeBlock } from '../store/helpers';
 import { playSubtleChime } from '../store/sound';
-import { ThemeId } from '../store/types';
+import { isDelegatedInkSupported } from '../store/stylusEngine';
+import { PalmRejectionMode, StylusSmoothing, StylusStrokeMode, ThemeId } from '../store/types';
+import { StylusCalibrationPad } from '../components/StylusCalibrationPad';
+import { PWAInstallButton } from '../components/PWAInstallButton';
 
 interface SettingsViewProps {
   store: CadernoStore;
@@ -360,7 +363,270 @@ export function SettingsView({ store }: SettingsViewProps) {
         </div>
       </section>
 
-      {/* Section 2: Local-first Academic Data */}
+      {/* Section 3: Digital Stylus Calibration & Low-Latency Preferences */}
+      <section className="space-y-4 pt-4 border-t border-[var(--border)]">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <div>
+            <h2 className="text-base font-semibold text-[var(--ink)]">Caneta digital</h2>
+            <p className="text-xs text-[var(--ink-3)] mt-0.5">
+              Calibração, estabilidade do traço e latência para escrita à mão livre em Material.
+            </p>
+          </div>
+          <span className="text-xs text-[var(--ink-3)]">
+            {isDelegatedInkSupported()
+              ? 'Tinta nativa Windows suportada'
+              : 'Motor de dupla camada ativo'}
+          </span>
+        </div>
+
+        <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] divide-y divide-[var(--border)]">
+          {/* Stroke consistency (Uniform default vs Pressure) */}
+          <div className="p-4 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="text-sm font-medium text-[var(--ink)]">Perfil do traço</div>
+              <div className="text-xs text-[var(--ink-3)] mt-0.5">
+                Uniforme mantém espessura constante sem variações de pressão.
+              </div>
+            </div>
+            <div className="inline-flex p-0.5 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border)]">
+              {(
+                [
+                  { id: 'uniform', label: 'Uniforme' },
+                  { id: 'pressure', label: 'Pressão' },
+                ] as { id: StylusStrokeMode; label: string }[]
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => store.updateStylusPrefs({ strokeMode: opt.id })}
+                  className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    store.uiPrefs.stylus.strokeMode === opt.id
+                      ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs'
+                      : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* MPP diagonal smoothing */}
+          <div className="p-4 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="text-sm font-medium text-[var(--ink)]">Estabilização</div>
+              <div className="text-xs text-[var(--ink-3)] mt-0.5">
+                Suaviza micro-tremores diagonais da caneta sem criar arrasto.
+              </div>
+            </div>
+            <div className="inline-flex p-0.5 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border)]">
+              {(
+                [
+                  { id: 'off', label: 'Desligada' },
+                  { id: 'soft', label: 'Suave' },
+                  { id: 'firm', label: 'Firme' },
+                ] as { id: StylusSmoothing; label: string }[]
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => store.updateStylusPrefs({ smoothing: opt.id })}
+                  className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    store.uiPrefs.stylus.smoothing === opt.id
+                      ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs'
+                      : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Palm rejection default */}
+          <div className="p-4 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="text-sm font-medium text-[var(--ink)]">Rejeição de palma</div>
+              <div className="text-xs text-[var(--ink-3)] mt-0.5">
+                Automática bloqueia toques do pulso assim que a caneta aproxima do ecrã.
+              </div>
+            </div>
+            <div className="inline-flex p-0.5 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border)]">
+              {(
+                [
+                  { id: 'auto', label: 'Automática' },
+                  { id: 'stylus-only', label: 'Só caneta' },
+                  { id: 'off', label: 'Livre' },
+                ] as { id: PalmRejectionMode; label: string }[]
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => store.updateStylusPrefs({ palmRejection: opt.id })}
+                  className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    store.uiPrefs.stylus.palmRejection === opt.id
+                      ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs'
+                      : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Low latency, Windows Delegated Ink, Tip prediction, Pen eraser button */}
+          <div className="p-4 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="text-sm font-medium text-[var(--ink)]">Latência e atalhos da caneta</div>
+              <div className="text-xs text-[var(--ink-3)] mt-0.5">
+                Camada dessincronizada, predição de ponta, tinta do SO e botão borracha.
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  {
+                    key: 'lowLatency' as const,
+                    label: 'Baixa latência',
+                    active: store.uiPrefs.stylus.lowLatency,
+                  },
+                  {
+                    key: 'delegatedInk' as const,
+                    label: 'Tinta Windows',
+                    active: store.uiPrefs.stylus.delegatedInk,
+                  },
+                  {
+                    key: 'prediction' as const,
+                    label: 'Predição',
+                    active: store.uiPrefs.stylus.prediction,
+                  },
+                  {
+                    key: 'penEraserButton' as const,
+                    label: 'Botão borracha',
+                    active: store.uiPrefs.stylus.penEraserButton,
+                  },
+                ] as const
+              ).map((toggle) => (
+                <button
+                  key={toggle.key}
+                  type="button"
+                  onClick={() =>
+                    store.updateStylusPrefs({ [toggle.key]: !toggle.active })
+                  }
+                  className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
+                    toggle.active
+                      ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                      : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink-3)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  {toggle.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Tip parallax offset calibration */}
+          <div className="p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="text-sm font-medium text-[var(--ink)]">
+                  Alinhamento da ponta (paralaxe)
+                </div>
+                <div className="text-xs text-[var(--ink-3)] mt-0.5">
+                  Compensa pequenos desvios entre a ponta física da caneta e o traço no vidro.
+                </div>
+              </div>
+              {(store.uiPrefs.stylus.offsetX !== 0 || store.uiPrefs.stylus.offsetY !== 0) && (
+                <button
+                  type="button"
+                  onClick={() => store.updateStylusPrefs({ offsetX: 0, offsetY: 0 })}
+                  className="text-xs font-medium text-[var(--accent)] hover:underline whitespace-nowrap"
+                >
+                  Centrar (0 px)
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <label className="flex items-center gap-3 text-xs text-[var(--ink-2)]">
+                <span className="w-16 shrink-0">Horizontal</span>
+                <input
+                  type="range"
+                  min={-12}
+                  max={12}
+                  step={1}
+                  value={store.uiPrefs.stylus.offsetX}
+                  onChange={(e) =>
+                    store.updateStylusPrefs({ offsetX: Number(e.target.value) })
+                  }
+                  className="flex-1 accent-[var(--accent)]"
+                />
+                <span className="w-12 text-right font-mono-num tabular-nums text-[var(--ink)]">
+                  {store.uiPrefs.stylus.offsetX > 0
+                    ? `+${store.uiPrefs.stylus.offsetX}`
+                    : store.uiPrefs.stylus.offsetX}{' '}
+                  px
+                </span>
+              </label>
+
+              <label className="flex items-center gap-3 text-xs text-[var(--ink-2)]">
+                <span className="w-16 shrink-0">Vertical</span>
+                <input
+                  type="range"
+                  min={-12}
+                  max={12}
+                  step={1}
+                  value={store.uiPrefs.stylus.offsetY}
+                  onChange={(e) =>
+                    store.updateStylusPrefs({ offsetY: Number(e.target.value) })
+                  }
+                  className="flex-1 accent-[var(--accent)]"
+                />
+                <span className="w-12 text-right font-mono-num tabular-nums text-[var(--ink)]">
+                  {store.uiPrefs.stylus.offsetY > 0
+                    ? `+${store.uiPrefs.stylus.offsetY}`
+                    : store.uiPrefs.stylus.offsetY}{' '}
+                  px
+                </span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        {/* Live Test & Calibration Surface */}
+        <StylusCalibrationPad
+          prefs={store.uiPrefs.stylus}
+          onResetPrefs={() => {
+            store.resetStylusPrefs();
+            showStatus('Preferências da caneta digital repostas para o padrão.');
+          }}
+        />
+      </section>
+
+      {/* Section 4: Installable Offline PWA */}
+      <section className="space-y-4 pt-4 border-t border-[var(--border)]">
+        <div>
+          <h2 className="text-base font-semibold text-[var(--ink)]">Aplicação local (PWA)</h2>
+          <p className="text-xs text-[var(--ink-3)] mt-0.5">
+            Instale no Windows ou tablet para abrir sem barra do navegador e estudar 100% offline.
+          </p>
+        </div>
+
+        <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="text-sm font-medium text-[var(--ink)]">
+              Modo janela autónoma e cache offline
+            </div>
+            <div className="text-xs text-[var(--ink-3)] mt-0.5">
+              Mantém PDFs, anotações e dados académicos acessíveis mesmo sem ligação à internet.
+            </div>
+          </div>
+          <PWAInstallButton variant="settings" />
+        </div>
+      </section>
+
+      {/* Section 5: Local-first Academic Data */}
       <section className="space-y-4 pt-4 border-t border-[var(--border)]">
         <div>
           <h2 className="text-base font-semibold text-[var(--ink)]">

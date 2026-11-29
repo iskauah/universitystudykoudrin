@@ -17,10 +17,12 @@ import {
   StandaloneError,
   StudyMode,
   StudyTask,
+  StylusPreferences,
   ThemeId,
   UiPreferences,
   UnifiedReviewItem,
 } from './types';
+import { DEFAULT_STYLUS_PREFS } from './stylusEngine';
 import { createSeedAcademicState } from './seedData';
 import {
   addDaysIso,
@@ -47,6 +49,7 @@ const DEFAULT_UI_PREFS: UiPreferences = {
   soundEnabled: true,
   primeTimeWindow: 'manha',
   primeTimeBlocks: DEFAULT_PRIME_BLOCKS,
+  stylus: DEFAULT_STYLUS_PREFS,
 };
 
 function loadAcademicState(): AcademicState {
@@ -111,6 +114,32 @@ function loadUiPrefs(): UiPreferences {
         ? validBlocks
         : [{ id: `pt_${primeTimeWindow}`, startHour: fallbackCfg.startHour, endHour: fallbackCfg.endHour }];
 
+    const rawStylus = parsed.stylus;
+    const stylus: StylusPreferences = {
+      strokeMode: rawStylus?.strokeMode === 'pressure' ? 'pressure' : 'uniform',
+      smoothing:
+        rawStylus?.smoothing === 'off' || rawStylus?.smoothing === 'firm'
+          ? rawStylus.smoothing
+          : 'soft',
+      lowLatency: typeof rawStylus?.lowLatency === 'boolean' ? rawStylus.lowLatency : true,
+      delegatedInk: typeof rawStylus?.delegatedInk === 'boolean' ? rawStylus.delegatedInk : true,
+      prediction: typeof rawStylus?.prediction === 'boolean' ? rawStylus.prediction : true,
+      palmRejection:
+        rawStylus?.palmRejection === 'stylus-only' || rawStylus?.palmRejection === 'off'
+          ? rawStylus.palmRejection
+          : 'auto',
+      penEraserButton:
+        typeof rawStylus?.penEraserButton === 'boolean' ? rawStylus.penEraserButton : true,
+      offsetX:
+        typeof rawStylus?.offsetX === 'number'
+          ? Math.max(-12, Math.min(12, Math.round(rawStylus.offsetX)))
+          : 0,
+      offsetY:
+        typeof rawStylus?.offsetY === 'number'
+          ? Math.max(-12, Math.min(12, Math.round(rawStylus.offsetY)))
+          : 0,
+    };
+
     return {
       theme,
       themeConfirmed: Boolean(parsed.themeConfirmed),
@@ -121,6 +150,7 @@ function loadUiPrefs(): UiPreferences {
       soundEnabled: typeof parsed.soundEnabled === 'boolean' ? parsed.soundEnabled : true,
       primeTimeWindow,
       primeTimeBlocks,
+      stylus,
     };
   } catch {
     return DEFAULT_UI_PREFS;
@@ -356,6 +386,31 @@ export function useCadernoStore() {
       ].sort((a, b) => a.startHour - b.startHour);
       return { ...prev, primeTimeBlocks: next };
     });
+  }, []);
+
+  const updateStylusPrefs = useCallback((patch: Partial<StylusPreferences>) => {
+    setUiPrefs((prev) => ({
+      ...prev,
+      stylus: {
+        ...prev.stylus,
+        ...patch,
+        offsetX:
+          patch.offsetX !== undefined
+            ? Math.max(-12, Math.min(12, Math.round(patch.offsetX)))
+            : prev.stylus.offsetX,
+        offsetY:
+          patch.offsetY !== undefined
+            ? Math.max(-12, Math.min(12, Math.round(patch.offsetY)))
+            : prev.stylus.offsetY,
+      },
+    }));
+  }, []);
+
+  const resetStylusPrefs = useCallback(() => {
+    setUiPrefs((prev) => ({
+      ...prev,
+      stylus: DEFAULT_STYLUS_PREFS,
+    }));
   }, []);
 
   // --- Navigation with Continuity Context ---
@@ -1456,6 +1511,8 @@ export function useCadernoStore() {
     updatePrimeTimeBlock,
     removePrimeTimeBlock,
     togglePrimeTimePreset,
+    updateStylusPrefs,
+    resetStylusPrefs,
     setActiveSemester,
     addSemester,
     addDiscipline,

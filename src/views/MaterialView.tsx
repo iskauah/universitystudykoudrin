@@ -1,5 +1,17 @@
-import React, { useMemo, useState } from 'react';
-import { ArrowRight, Check, Plus, Trash2, X } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowRight,
+  Check,
+  ChevronDown,
+  Download,
+  FileText,
+  Layers,
+  PenTool,
+  Plus,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
 import { CadernoStore } from '../store/useCadernoStore';
 import {
   addDaysIso,
@@ -11,7 +23,24 @@ import {
   getTodayIso,
 } from '../store/helpers';
 import { AssessmentType } from '../store/types';
+import { PdfDocumentSummary, PdfPageTemplate } from '../store/pdfTypes';
+import {
+  createPdfDocument,
+  deleteAllPdfsForDiscipline,
+  deletePdfDocument,
+  formatBytesPt,
+  getPdfDocument,
+  listPdfSummariesByDiscipline,
+} from '../store/pdfLibraryDb';
+import {
+  createBlankNotebookPdf,
+  exportAnnotatedPdf,
+  inspectPdfPageCount,
+  mergePdfDocuments,
+  triggerPdfDownload,
+} from '../store/pdfOperations';
 import { Modal } from '../components/Modal';
+import { PdfStudioModal } from '../components/PdfStudioModal';
 
 interface MaterialViewProps {
   store: CadernoStore;
@@ -46,6 +75,160 @@ export function MaterialView({
   const [newTopic, setNewTopic] = useState('');
   const [semesterModalOpen, setSemesterModalOpen] = useState(false);
   const [assessmentModalOpen, setAssessmentModalOpen] = useState(false);
+
+  // Integrated PDF library state (IndexedDB per discipline)
+  const [pdfDocs, setPdfDocs] = useState<PdfDocumentSummary[]>([]);
+  const [openPdfId, setOpenPdfId] = useState<string | null>(null);
+  const [isDraggingPdf, setIsDraggingPdf] = useState(false);
+  const [selectedMergeIds, setSelectedMergeIds] = useState<string[]>([]);
+  const [pdfBusy, setPdfBusy] = useState(false);
+  const [pdfFeedback, setPdfFeedback] = useState<string | null>(null);
+  const [showNotebookMenu, setShowNotebookMenu] = useState(false);
+  const pdfFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const selectedDisciplineId = selectedDiscipline?.id ?? null;
+
+  const reloadDisciplinePdfs = useCallback(async () => {
+    if (!selectedDisciplineId) {
+      setPdfDocs([]);
+      return;
+    }
+    try {
+      const list = await listPdfSummariesByDiscipline(selectedDisciplineId);
+      setPdfDocs(list);
+    } catch {
+      setPdfDocs([]);
+    }
+  }, [selectedDisciplineId]);
+
+  useEffect(() => {
+    setSelectedMergeIds([]);
+    reloadDisciplinePdfs();
+  }, [reloadDisciplinePdfs]);
+
+  const showPdfNote = (msg: string) => {
+    setPdfFeedback(msg);
+    window.setTimeout(() => setPdfFeedback(null), 2600);
+  };
+
+  const handleImportPdfFiles = async (fileList: FileList | File[]) => {
+    if (!selectedDisciplineId) return;
+    const files = Array.from(fileList).filter(
+      (f) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')
+    );
+    if (files.length === 0) {
+      showPdfNote('Selecione ficheiros em formato PDF.');
+      return;
+    }
+    setPdfBusy(true);
+    try {
+      let lastCreatedId: string | null = null;
+      for (const file of files) {
+        const bytes = await file.arrayBuffer();
+        const pageCount = await inspectPdfPageCount(bytes);
+        const created = await createPdfDocument({
+          disciplineId: selectedDisciplineId,
+          name: file.name,
+          pdfBytes: bytes,
+          pageCount,
+          initialLabel: 'Importação original',
+        });
+        lastCreatedId = created.id;
+      }
+      await reloadDisciplinePdfs();
+      if (files.length === 1 && lastCreatedId) {
+        showPdfNote(`${files[0].name} importado.`);
+      } else {
+        showPdfNote(`${files.length} PDFs importados.`);
+      }
+    } catch {
+      showPdfNote('Não foi possível ler um dos ficheiros PDF.');
+    } finally {
+      setPdfBusy(false);
+    }
+  };
+
+  const handleCreateStylusNotebook = async (template: PdfPageTemplate = 'dotted') => {
+    if (!selectedDiscipline || pdfBusy) return;
+    setShowNotebookMenu(false);
+    setPdfBusy(true);
+    try {
+      const templateLabels: Record<PdfPageTemplate, string> = {
+        dotted: 'Pontilhado',
+        grid: 'Quadriculado',
+        lined: 'Pautado',
+        exercise: 'Exercício',
+        blank: 'Branco',
+      };
+      const prefix = template === 'exercise' ? 'Folha de exercício' : 'Caderno';
+      const title = `${prefix} · ${selectedDiscipline.code}`;
+      const { pdfBytes, pageCount } = await createBlankNotebookPdf(
+        `${selectedDiscipline.name} (${selectedDiscipline.code})`,
+        2,
+        template
+      );
+      const created = await createPdfDocument({
+        disciplineId: selectedDiscipline.id,
+        name: `${title}.pdf`,
+        pdfBytes,
+        pageCount,
+        initialLabel: `Caderno ${templateLabels[template].toLowerCase()} criado`,
+      });
+      await reloadDisciplinePdfs();
+      setOpenPdfId(created.id);
+    } finally {
+      setPdfBusy(false);
+    }
+  };
+
+  const handleMergeSelectedPdfs = async () => {
+    if (!selectedDiscipline || selectedMergeIds.length < 2 || pdfBusy) return;
+    setPdfBusy(true);
+    try {
+      const records = [];
+      for (const id of selectedMergeIds) {
+        const doc = await getPdfDocument(id);
+        if (doc) records.push(doc);
+      }
+      if (records.length < 2) return;
+      const merged = await mergePdfDocuments(
+        records.map((r) => ({ pdfBytes: r.pdfBytes, annotations: r.annotations }))
+      );
+      const mergedName = `${selectedDiscipline.code} · Consolidado (${records.length} PDFs).pdf`;
+      const created = await createPdfDocument({
+        disciplineId: selectedDiscipline.id,
+        name: mergedName,
+        pdfBytes: merged.pdfBytes,
+        pageCount: merged.pageCount,
+        annotations: merged.annotations,
+        initialLabel: `Fusão de ${records.length} documentos`,
+      });
+      setSelectedMergeIds([]);
+      await reloadDisciplinePdfs();
+      setOpenPdfId(created.id);
+    } finally {
+      setPdfBusy(false);
+    }
+  };
+
+  const handleExportPdfSummary = async (docId: string) => {
+    setPdfBusy(true);
+    try {
+      const doc = await getPdfDocument(docId);
+      if (!doc) return;
+      const baked = await exportAnnotatedPdf(doc.pdfBytes, doc.annotations);
+      triggerPdfDownload(baked, doc.name);
+      showPdfNote('PDF exportado.');
+    } finally {
+      setPdfBusy(false);
+    }
+  };
+
+  const handleDeletePdf = async (docId: string) => {
+    await deletePdfDocument(docId);
+    setSelectedMergeIds((prev) => prev.filter((id) => id !== docId));
+    await reloadDisciplinePdfs();
+  };
 
   // Semester form state
   const [semName, setSemName] = useState('');
@@ -328,7 +511,11 @@ export function MaterialView({
                   </label>
                   <button
                     type="button"
-                    onClick={() => store.deleteDiscipline(selectedDiscipline.id)}
+                    onClick={() => {
+                      const id = selectedDiscipline.id;
+                      store.deleteDiscipline(id);
+                      deleteAllPdfsForDiscipline(id).catch(() => undefined);
+                    }}
                     className="text-xs text-[var(--ink-3)] hover:text-[var(--err)] inline-flex items-center gap-1 py-1"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -336,6 +523,209 @@ export function MaterialView({
                   </button>
                 </div>
               </div>
+
+              {/* Phase 1: Centralized PDF & Digital Stylus Documents */}
+              <section aria-label="Documentos PDF" className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-baseline gap-2.5">
+                    <h3 className="text-sm font-semibold text-[var(--ink)]">Documentos PDF</h3>
+                    {pdfDocs.length > 0 && (
+                      <span className="text-xs tabular-nums text-[var(--ink-3)]">
+                        {pdfDocs.length}
+                      </span>
+                    )}
+                    {pdfFeedback && (
+                      <span className="text-xs text-[var(--accent)]">· {pdfFeedback}</span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {selectedMergeIds.length >= 2 && (
+                      <button
+                        type="button"
+                        disabled={pdfBusy}
+                        onClick={handleMergeSelectedPdfs}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-xs font-medium hover:bg-[var(--accent-hover)] whitespace-nowrap"
+                      >
+                        <Layers className="w-3.5 h-3.5" />
+                        Fundir ({selectedMergeIds.length})
+                      </button>
+                    )}
+
+                    <div className="relative">
+                      <button
+                        type="button"
+                        disabled={pdfBusy}
+                        onClick={() => setShowNotebookMenu((v) => !v)}
+                        aria-expanded={showNotebookMenu}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-[var(--ink-2)] hover:text-[var(--ink)] transition-colors whitespace-nowrap"
+                      >
+                        <PenTool className="w-3.5 h-3.5" />
+                        Novo caderno
+                        <ChevronDown className="w-3 h-3" />
+                      </button>
+
+                      {showNotebookMenu && (
+                        <div className="absolute right-0 mt-1.5 w-44 rounded-lg border border-[var(--border)] bg-[var(--surface)] shadow-md py-1 z-20 text-xs">
+                          {(
+                            [
+                              { id: 'dotted', label: 'Pontilhado' },
+                              { id: 'grid', label: 'Quadriculado' },
+                              { id: 'lined', label: 'Pautado' },
+                              { id: 'exercise', label: 'Folha de exercício' },
+                              { id: 'blank', label: 'Branco' },
+                            ] as const
+                          ).map((tpl) => (
+                            <button
+                              key={tpl.id}
+                              type="button"
+                              onClick={() => handleCreateStylusNotebook(tpl.id)}
+                              className="w-full text-left px-3 py-1.5 text-[var(--ink)] hover:bg-[var(--surface-subtle)] transition-colors"
+                            >
+                              {tpl.label}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <input
+                      ref={pdfFileInputRef}
+                      type="file"
+                      accept="application/pdf"
+                      multiple
+                      onChange={(e) => {
+                        if (e.target.files) handleImportPdfFiles(e.target.files);
+                        e.target.value = '';
+                      }}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      disabled={pdfBusy}
+                      onClick={() => pdfFileInputRef.current?.click()}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent)] hover:underline whitespace-nowrap"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      Importar PDF
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setIsDraggingPdf(true);
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      setIsDraggingPdf(false);
+                    }
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setIsDraggingPdf(false);
+                    if (e.dataTransfer.files?.length) {
+                      handleImportPdfFiles(e.dataTransfer.files);
+                    }
+                  }}
+                  className={`rounded-xl border transition-colors ${
+                    isDraggingPdf
+                      ? 'border-[var(--accent)] bg-[var(--accent-soft)]/30'
+                      : 'border-[var(--border)] bg-[var(--surface)]'
+                  }`}
+                >
+                  {pdfDocs.length === 0 ? (
+                    <div className="p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-sm text-[var(--ink-2)]">
+                      <span>
+                        Arraste PDFs para aqui ou crie um caderno para anotar com caneta digital.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => pdfFileInputRef.current?.click()}
+                        className="text-xs font-medium text-[var(--accent)] hover:underline whitespace-nowrap shrink-0 self-start sm:self-auto"
+                      >
+                        Escolher PDF
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-[var(--border)]">
+                      {pdfDocs.map((doc) => {
+                        const checkedForMerge = selectedMergeIds.includes(doc.id);
+                        return (
+                          <div
+                            key={doc.id}
+                            className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-[var(--surface-subtle)]/40 transition-colors"
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              {pdfDocs.length >= 2 && (
+                                <input
+                                  type="checkbox"
+                                  checked={checkedForMerge}
+                                  onChange={() =>
+                                    setSelectedMergeIds((prev) =>
+                                      prev.includes(doc.id)
+                                        ? prev.filter((id) => id !== doc.id)
+                                        : [...prev, doc.id]
+                                    )
+                                  }
+                                  aria-label={`Selecionar ${doc.name} para fusão`}
+                                  className="rounded border-[var(--border-strong)] accent-[var(--accent)] shrink-0"
+                                />
+                              )}
+                              <FileText className="w-4 h-4 text-[var(--ink-3)] shrink-0" />
+                              <div className="min-w-0">
+                                <button
+                                  type="button"
+                                  onClick={() => setOpenPdfId(doc.id)}
+                                  className="text-left text-sm font-medium text-[var(--ink)] hover:text-[var(--accent)] truncate block max-w-full transition-colors"
+                                >
+                                  {doc.name}
+                                </button>
+                                <div className="text-xs text-[var(--ink-3)] tabular-nums">
+                                  {doc.pageCount} {doc.pageCount === 1 ? 'pág' : 'págs'} ·{' '}
+                                  {formatBytesPt(doc.sizeBytes)} · v{doc.versionCount}
+                                  {doc.annotationCount > 0
+                                    ? ` · ${doc.annotationCount} ${
+                                        doc.annotationCount === 1 ? 'anotação' : 'anotações'
+                                      }`
+                                    : ''}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => setOpenPdfId(doc.id)}
+                                className="text-xs font-medium text-[var(--accent)] hover:underline whitespace-nowrap"
+                              >
+                                Abrir
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleExportPdfSummary(doc.id)}
+                                title="Exportar PDF com anotações"
+                                className="p-1.5 rounded-md text-[var(--ink-3)] hover:text-[var(--ink)] transition-colors"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeletePdf(doc.id)}
+                                aria-label={`Eliminar ${doc.name}`}
+                                className="p-1.5 rounded-md text-[var(--ink-3)] hover:text-[var(--err)] transition-colors"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </section>
 
               {/* Assessments table */}
               <section className="space-y-3">
@@ -754,6 +1144,21 @@ export function MaterialView({
           </div>
         </form>
       </Modal>
+      {/* Integrated Full-Screen PDF & Digital Stylus Studio */}
+      {openPdfId && selectedDiscipline && (
+        <PdfStudioModal
+          documentId={openPdfId}
+          disciplineId={selectedDiscipline.id}
+          disciplineCode={selectedDiscipline.code}
+          siblingPdfs={pdfDocs}
+          stylusPrefs={store.uiPrefs.stylus}
+          onUpdateStylusPrefs={store.updateStylusPrefs}
+          onClose={() => setOpenPdfId(null)}
+          onLibraryChanged={() => {
+            reloadDisciplinePdfs();
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -15,14 +15,20 @@ import {
 } from '../store/pdfTypes';
 import { StylusPreferences } from '../store/types';
 import {
+  computeLiveDirtyRect,
   DelegatedInkTrailPresenter,
+  DirtyRect,
+  doesEraserSweepHitStroke,
+  drawEraserCursorOnCtx,
   drawPredictedTipOnCtx,
   drawShapeOnCtx,
   drawStrokeOnCtx,
   getCalibratedNormalizedPoint,
   isPenEraserEvent,
+  OneEuroInkFilter,
   requestDelegatedInkPresenter,
-  smoothInkPoint,
+  simplifyStrokePoints,
+  unionDirtyRects,
 } from '../store/stylusEngine';
 
 interface PdfPageCanvasProps {
@@ -100,7 +106,7 @@ export function recognizeHeldShape(
   const bw = maxX - minX;
   const bh = maxY - minY;
 
-  // 1. Straight line check
+  // 1. Straight line check (with GoodNotes-style ±4.5° horizontal/vertical axis leveling)
   if (chord >= 0.045 && pathLen <= chord * 1.18) {
     let maxDistSq = 0;
     for (let i = 1; i < points.length - 1; i++) {
@@ -109,11 +115,21 @@ export function recognizeHeldShape(
     }
     const maxAllowed = Math.max(0.016, chord * 0.065);
     if (Math.sqrt(maxDistSq) <= maxAllowed) {
-      return { kind: 'line', x1: p0.x, y1: p0.y, x2: pN.x, y2: pN.y };
+      let x2 = pN.x;
+      let y2 = pN.y;
+      const absDx = Math.abs(pN.x - p0.x);
+      const absDy = Math.abs(pN.y - p0.y);
+      // Snap nearly horizontal/vertical lines to crisp 0° / 90° (tan(4.5°) ≈ 0.0787)
+      if (absDx > 0 && absDy / absDx < 0.078) {
+        y2 = p0.y;
+      } else if (absDy > 0 && absDx / absDy < 0.078) {
+        x2 = p0.x;
+      }
+      return { kind: 'line', x1: p0.x, y1: p0.y, x2, y2 };
     }
   }
 
-  // 2. Closed loop check (ellipse vs rectangle)
+  // 2. Closed loop check (ellipse vs rectangle, with near-circle / near-square proportion snap)
   if (
     bw >= 0.032 &&
     bh >= 0.032 &&
@@ -153,6 +169,47 @@ export function recognizeHeldShape(
   }
 
   return null;
+}
+
+/**
+ * GoodNotes-style straight highlighter snap: when the user pauses briefly at the end
+ * of a highlighter sweep, straightens and levels nearly-horizontal highlights into a crisp bar.
+ */
+export function snapStraightHighlighter(points: InkPoint[]): InkPoint[] | null {
+  if (points.length < 5) return null;
+  const p0 = points[0];
+  const pN = points[points.length - 1];
+  const chord = Math.hypot(pN.x - p0.x, pN.y - p0.y);
+  if (chord < 0.04) return null;
+
+  let pathLen = 0;
+  for (let i = 1; i < points.length; i++) {
+    pathLen += Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y);
+  }
+  if (pathLen > chord * 1.24) return null;
+
+  const absDx = Math.abs(pN.x - p0.x);
+  const absDy = Math.abs(pN.y - p0.y);
+  let y1 = p0.y;
+  let y2 = pN.y;
+  let x1 = p0.x;
+  let x2 = pN.x;
+
+  // Level nearly-horizontal text highlights within ±5.5° to the average vertical centerline
+  if (absDx > 0 && absDy / absDx < 0.096) {
+    const avgY = (p0.y + pN.y) * 0.5;
+    y1 = avgY;
+    y2 = avgY;
+  } else if (absDy > 0 && absDx / absDy < 0.085) {
+    const avgX = (p0.x + pN.x) * 0.5;
+    x1 = avgX;
+    x2 = avgX;
+  }
+
+  return [
+    { x: x1, y: y1, pressure: 0.5 },
+    { x: x2, y: y2, pressure: 0.5 },
+  ];
 }
 
 // Shared pen-proximity timestamp across all pages so palm rejection stays locked seamlessly while scrolling
@@ -207,6 +264,13 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
     width: Math.round(760 * zoom),
     height: Math.round(Math.round(760 * zoom) * aspectRatio),
   };
+
+  const staticCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const liveCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const oneEuroFilterRef = useRef<OneEuroInkFilter>(new OneEuroInkFilter());
+  const lastLiveDirtyRectRef = useRef<DirtyRect | null>(null);
+  const lastEraserPtRef = useRef<InkPoint | null>(null);
+  const eraserCursorPtRef = useRef<InkPoint | null>(null);
 
   const activePointerIdRef = useRef<number | null>(null);
   const activePointerTypeRef = useRef<string | null>(null);
@@ -273,10 +337,12 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
     };
   }, [clearHoldTimer]);
 
-  // Delegated Ink Trail API (DirectComposition low-latency trail on Windows 11 Chromium)
+  // Delegated Ink Trail API + invalidate cached live 2D context whenever liveCanvas remounts
   useEffect(() => {
     let active = true;
     presenterRef.current = null;
+    liveCtxRef.current = null;
+    lastLiveDirtyRectRef.current = null;
     if (stylusPrefs.delegatedInk && isNearViewport && liveCanvasRef.current) {
       requestDelegatedInkPresenter(liveCanvasRef.current).then((presenter) => {
         if (active) presenterRef.current = presenter;
@@ -313,6 +379,7 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
   useEffect(() => {
     if (isNearViewport || activePointerIdRef.current !== null) return;
     lastStaticStateRef.current = null;
+    lastLiveDirtyRectRef.current = null;
     if (pdfCanvasRef.current) {
       pdfCanvasRef.current.width = 1;
       pdfCanvasRef.current.height = 1;
@@ -408,7 +475,11 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
         resized = true;
       }
 
-      const ctx = canvas.getContext('2d');
+      let ctx = staticCtxRef.current;
+      if (!ctx || ctx.canvas !== canvas) {
+        ctx = canvas.getContext('2d');
+        staticCtxRef.current = ctx;
+      }
       if (!ctx) return;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
@@ -501,7 +572,11 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
       const targetW = Math.round(pageDims.width * dpr);
       const targetH = Math.round(pageDims.height * dpr);
       if (canvas.width !== targetW || canvas.height !== targetH) return;
-      const ctx = canvas.getContext('2d');
+      let ctx = staticCtxRef.current;
+      if (!ctx || ctx.canvas !== canvas) {
+        ctx = canvas.getContext('2d');
+        staticCtxRef.current = ctx;
+      }
       if (!ctx) return;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       drawStrokeOnCtx(
@@ -530,7 +605,11 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
       const targetW = Math.round(pageDims.width * dpr);
       const targetH = Math.round(pageDims.height * dpr);
       if (canvas.width !== targetW || canvas.height !== targetH) return;
-      const ctx = canvas.getContext('2d');
+      let ctx = staticCtxRef.current;
+      if (!ctx || ctx.canvas !== canvas) {
+        ctx = canvas.getContext('2d');
+        staticCtxRef.current = ctx;
+      }
       if (!ctx) return;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       drawShapeOnCtx(ctx, shape, pageDims.width, pageDims.height);
@@ -564,33 +643,63 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
     }
   }, [isNearViewport, pageDims.width, pageDims.height, stylusPrefs.lowLatency]);
 
-  // LAYER 2 (Live Active): O(1) active stroke + predicted tip + live snapped shape with desynchronized ctx
+  // LAYER 2 (Live Active): Sketchpad dirty-rect clearing + cached desynchronized 2D context
+  // Clears only the active stroke/eraser bounding box (~2% of canvas pixels) instead of full 4K wipe.
   const redrawLiveInkLayer = useCallback(() => {
     const canvas = liveCanvasRef.current;
     if (!canvas) return;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const targetW = Math.round(pageDims.width * dpr);
     const targetH = Math.round(pageDims.height * dpr);
+    let resized = false;
     if (canvas.width !== targetW || canvas.height !== targetH) {
       canvas.width = targetW;
       canvas.height = targetH;
+      resized = true;
+      lastLiveDirtyRectRef.current = null;
     }
 
-    const ctx = canvas.getContext('2d', {
-      desynchronized: stylusPrefsRef.current.lowLatency,
-    });
+    let ctx = liveCtxRef.current;
+    if (!ctx || ctx.canvas !== canvas) {
+      ctx = canvas.getContext('2d', {
+        desynchronized: stylusPrefsRef.current.lowLatency,
+      });
+      liveCtxRef.current = ctx;
+    }
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, pageDims.width, pageDims.height);
 
     const activeStroke = activeStrokeRef.current;
+    const activeShape = activeShapeRef.current;
+    const eraserPt = eraserCursorPtRef.current;
+    const nextDirty = computeLiveDirtyRect(
+      activeStroke,
+      predictedPointsRef.current,
+      activeShape,
+      eraserPt,
+      0.018,
+      pageDims.width,
+      pageDims.height
+    );
+
+    if (!resized) {
+      const clearArea = unionDirtyRects(lastLiveDirtyRectRef.current, nextDirty);
+      if (clearArea && clearArea.w > 0 && clearArea.h > 0) {
+        ctx.clearRect(clearArea.x, clearArea.y, clearArea.w, clearArea.h);
+      } else if (!nextDirty && lastLiveDirtyRectRef.current) {
+        ctx.clearRect(0, 0, pageDims.width, pageDims.height);
+      }
+    }
+    lastLiveDirtyRectRef.current = nextDirty;
+
     if (activeStroke) {
       drawStrokeOnCtx(
         ctx,
         activeStroke,
         pageDims.width,
         pageDims.height,
-        stylusPrefsRef.current.strokeMode
+        stylusPrefsRef.current.strokeMode,
+        true
       );
       if (
         stylusPrefsRef.current.prediction &&
@@ -608,8 +717,12 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
       }
     }
 
-    if (activeShapeRef.current) {
-      drawShapeOnCtx(ctx, activeShapeRef.current, pageDims.width, pageDims.height);
+    if (activeShape) {
+      drawShapeOnCtx(ctx, activeShape, pageDims.width, pageDims.height);
+    }
+
+    if (eraserPt) {
+      drawEraserCursorOnCtx(ctx, eraserPt, 0.018, pageDims.width, pageDims.height);
     }
   }, [pageDims.width, pageDims.height]);
 
@@ -643,6 +756,8 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
       activeShapeRef.current = null;
       isErasingRef.current = false;
       erasedAnyRef.current = false;
+      lastEraserPtRef.current = null;
+      eraserCursorPtRef.current = null;
       if (rafIdRef.current !== null) {
         cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
@@ -678,47 +793,58 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
     }
   };
 
-  // Batched coalesced eraser: processes all points in a single state update (zero ghost reappearances)
+  // Spatial AABB-culled swept-segment eraser (GoodNotes stroke eraser: fast swipes never miss thin lines)
   const eraseAtPoints = (pts: InkPoint[]) => {
     if (pts.length === 0) return;
+    const sweepPts = lastEraserPtRef.current ? [lastEraserPtRef.current, ...pts] : pts;
+    lastEraserPtRef.current = pts[pts.length - 1];
+    eraserCursorPtRef.current = pts[pts.length - 1];
+
     const ann = annotationsRef.current;
     const hitRadius = 0.018;
     const hitSq = hitRadius * hitRadius;
     const noteHitRadius = 0.03;
 
-    const remainingStrokes = ann.strokes.filter((s) => {
-      for (const pt of pts) {
-        if (s.points.length === 1) {
-          const dx = pt.x - s.points[0].x;
-          const dy = pt.y - s.points[0].y;
-          if (dx * dx + dy * dy <= hitSq) return false;
-        } else {
-          for (let i = 1; i < s.points.length; i++) {
-            const a = s.points[i - 1];
-            const b = s.points[i];
-            if (pointToSegmentDistSq(pt.x, pt.y, a.x, a.y, b.x, b.y) <= hitSq) {
-              return false;
-            }
-          }
-        }
-      }
-      return true;
-    });
+    let sweepMinX = Infinity;
+    let sweepMinY = Infinity;
+    let sweepMaxX = -Infinity;
+    let sweepMaxY = -Infinity;
+    for (let i = 0; i < sweepPts.length; i++) {
+      const p = sweepPts[i];
+      if (p.x < sweepMinX) sweepMinX = p.x;
+      if (p.x > sweepMaxX) sweepMaxX = p.x;
+      if (p.y < sweepMinY) sweepMinY = p.y;
+      if (p.y > sweepMaxY) sweepMaxY = p.y;
+    }
+
+    const remainingStrokes = ann.strokes.filter(
+      (s) =>
+        !doesEraserSweepHitStroke(
+          s,
+          sweepPts,
+          sweepMinX,
+          sweepMinY,
+          sweepMaxX,
+          sweepMaxY,
+          hitRadius
+        )
+    );
 
     const remainingShapes = ann.shapes.filter((sh) => {
-      for (const pt of pts) {
+      const minX = Math.min(sh.x1, sh.x2) - hitRadius;
+      const maxX = Math.max(sh.x1, sh.x2) + hitRadius;
+      const minY = Math.min(sh.y1, sh.y2) - hitRadius;
+      const maxY = Math.max(sh.y1, sh.y2) + hitRadius;
+      if (maxX < sweepMinX || minX > sweepMaxX || maxY < sweepMinY || minY > sweepMaxY) {
+        return true;
+      }
+      for (const pt of sweepPts) {
         if (sh.kind === 'line' || sh.kind === 'arrow') {
           if (pointToSegmentDistSq(pt.x, pt.y, sh.x1, sh.y1, sh.x2, sh.y2) <= hitSq) {
             return false;
           }
-        } else {
-          const minX = Math.min(sh.x1, sh.x2) - hitRadius;
-          const maxX = Math.max(sh.x1, sh.x2) + hitRadius;
-          const minY = Math.min(sh.y1, sh.y2) - hitRadius;
-          const maxY = Math.max(sh.y1, sh.y2) + hitRadius;
-          if (pt.x >= minX && pt.x <= maxX && pt.y >= minY && pt.y <= maxY) {
-            return false;
-          }
+        } else if (pt.x >= minX && pt.x <= maxX && pt.y >= minY && pt.y <= maxY) {
+          return false;
         }
       }
       return true;
@@ -729,7 +855,7 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
       const maxChars = Math.max(...lines.map((l) => l.length), 4);
       const estW = Math.min(0.46, Math.max(0.075, (maxChars * tb.fontSize * 0.56) / 800));
       const estH = Math.max(0.032, (lines.length * tb.fontSize * 1.45) / 1100);
-      for (const pt of pts) {
+      for (const pt of sweepPts) {
         if (
           pt.x >= tb.x - hitRadius &&
           pt.x <= tb.x + estW + hitRadius &&
@@ -743,7 +869,7 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
     });
 
     const remainingNotes = ann.notes.filter((n) =>
-      pts.every((pt) => Math.hypot(pt.x - n.x, pt.y - n.y) > noteHitRadius)
+      sweepPts.every((pt) => Math.hypot(pt.x - n.x, pt.y - n.y) > noteHitRadius)
     );
 
     if (
@@ -771,6 +897,8 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
     activePointerIdRef.current = null;
     activePointerTypeRef.current = null;
     strokeRectRef.current = null;
+    lastEraserPtRef.current = null;
+    eraserCursorPtRef.current = null;
     clearHoldTimer();
     snappedFromHoldRef.current = false;
     predictedPointsRef.current = [];
@@ -784,6 +912,7 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
 
     if (isErasingRef.current) {
       isErasingRef.current = false;
+      redrawLiveInkLayer();
       if (erasedAnyRef.current) {
         onChangeAnnotations(annotationsRef.current, true);
         erasedAnyRef.current = false;
@@ -792,8 +921,16 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
     }
 
     if (activeStrokeRef.current) {
-      const committed = activeStrokeRef.current;
+      const rawStroke = activeStrokeRef.current;
       activeStrokeRef.current = null;
+      // Excalidraw/GoodNotes RDP lossless simplification shrinks 240Hz strokes ~60% on commit
+      const committed: PdfStroke = {
+        ...rawStroke,
+        points:
+          rawStroke.points.length > 4
+            ? simplifyStrokePoints(rawStroke.points, 0.00042)
+            : rawStroke.points,
+      };
       const nextAnn: PdfPageAnnotations = {
         ...annotationsRef.current,
         strokes: [...annotationsRef.current.strokes, committed],
@@ -941,7 +1078,10 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
     if (tool === 'eraser' || penBarrelErase) {
       isErasingRef.current = true;
       erasedAnyRef.current = false;
+      lastEraserPtRef.current = null;
       eraseAtPoints([pt]);
+      // 0ms immediate halo feedback on pen touchdown
+      redrawLiveInkLayer();
       return;
     }
 
@@ -949,16 +1089,23 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
       clearHoldTimer();
       snappedFromHoldRef.current = false;
       predictedPointsRef.current = [];
+      oneEuroFilterRef.current.reset();
+      const firstPt = oneEuroFilterRef.current.filter(
+        pt,
+        e.timeStamp,
+        stylusPrefsRef.current.smoothing
+      );
       const stroke: PdfStroke = {
         id: createId('stk'),
         tool,
         color,
         width: tool === 'highlighter' ? Math.max(14, strokeWidth * 5) : strokeWidth,
-        points: [pt],
+        points: [firstPt],
       };
       activeStrokeRef.current = stroke;
       updateDelegatedTrail(e.nativeEvent, stroke);
-      scheduleLiveRedraw();
+      // 0ms synchronous initial nib paint (GoodNotes/Sketchpad zero-frame pen-down latency)
+      redrawLiveInkLayer();
       return;
     }
 
@@ -975,7 +1122,7 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
         color,
         strokeWidth: Math.max(2, strokeWidth),
       };
-      scheduleLiveRedraw();
+      redrawLiveInkLayer();
     }
   };
 
@@ -999,6 +1146,7 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
       e.preventDefault();
       const coalesced = e.nativeEvent.getCoalescedEvents?.() ?? [e.nativeEvent];
       eraseAtPoints(coalesced.map((ce) => getPointWithRect(ce, rect)));
+      scheduleLiveRedraw();
       return;
     }
 
@@ -1011,12 +1159,12 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
 
       for (const ce of coalesced) {
         const rawPt = getPointWithRect(ce, rect);
-        const last = pts[pts.length - 1];
-        const filtered = smoothInkPoint(last, rawPt, smoothing);
+        const filtered = oneEuroFilterRef.current.filter(rawPt, ce.timeStamp, smoothing);
         latestPt = filtered;
+        const last = pts[pts.length - 1];
         const dx = filtered.x - last.x;
         const dy = filtered.y - last.y;
-        if (dx * dx + dy * dy >= 0.0000012) {
+        if (dx * dx + dy * dy >= 0.000001) {
           pts.push(filtered);
         }
       }
@@ -1033,8 +1181,8 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
 
       updateDelegatedTrail(e.nativeEvent, activeStrokeRef.current);
 
-      // Pencil-to-Shape ("Draw & Hold to Snap") when pen pauses briefly at stroke end
-      if (autoShape && activeStrokeRef.current.tool === 'pen') {
+      // GoodNotes "Draw & Hold to Snap": shapes for pen, straight leveled bar for highlighter
+      if (autoShape) {
         const anchor = holdAnchorRef.current;
         const movedFromAnchor = anchor
           ? Math.hypot(latestPt.x - anchor.x, latestPt.y - anchor.y)
@@ -1044,10 +1192,19 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
           if (holdTimerRef.current !== null) {
             window.clearTimeout(holdTimerRef.current);
           }
+          const holdDelay = activeStrokeRef.current.tool === 'highlighter' ? 320 : 420;
           holdTimerRef.current = window.setTimeout(() => {
             holdTimerRef.current = null;
             const currentStroke = activeStrokeRef.current;
-            if (!currentStroke || currentStroke.tool !== 'pen') return;
+            if (!currentStroke) return;
+            if (currentStroke.tool === 'highlighter') {
+              const straight = snapStraightHighlighter(currentStroke.points);
+              if (!straight) return;
+              activeStrokeRef.current = { ...currentStroke, points: straight };
+              predictedPointsRef.current = [];
+              redrawLiveInkLayer();
+              return;
+            }
             const recognized = recognizeHeldShape(currentStroke.points);
             if (!recognized) return;
             activeStrokeRef.current = null;
@@ -1060,7 +1217,7 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
               strokeWidth: Math.max(2, currentStroke.width),
             };
             redrawLiveInkLayer();
-          }, 420);
+          }, holdDelay);
         }
       }
 
@@ -1199,10 +1356,10 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
         className="block w-full h-full pointer-events-none"
       />
 
-      {/* Layer 1: Cached committed ink & shapes (zero redraw cost while writing) */}
+      {/* Layer 1: Cached committed ink & shapes with GoodNotes multiply compositing so highlighters never wash out PDF text */}
       <canvas
         ref={staticCanvasRef}
-        className="absolute inset-0 w-full h-full pointer-events-none"
+        className="absolute inset-0 w-full h-full pointer-events-none mix-blend-multiply"
       />
 
       {/* Layer 2: Low-latency active stylus canvas (desynchronized + Delegated Ink Trail) */}

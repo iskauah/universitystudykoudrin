@@ -3,13 +3,17 @@ import { RotateCcw } from 'lucide-react';
 import { InkPoint, PdfStroke } from '../store/pdfTypes';
 import { StylusPreferences } from '../store/types';
 import {
+  computeLiveDirtyRect,
   DelegatedInkTrailPresenter,
+  DirtyRect,
   drawPredictedTipOnCtx,
   drawStrokeOnCtx,
   getCalibratedNormalizedPoint,
   isPenEraserEvent,
+  OneEuroInkFilter,
   requestDelegatedInkPresenter,
-  smoothInkPoint,
+  simplifyStrokePoints,
+  unionDirtyRects,
 } from '../store/stylusEngine';
 
 interface StylusCalibrationPadProps {
@@ -28,6 +32,10 @@ export function StylusCalibrationPad({ prefs, onResetPrefs }: StylusCalibrationP
   const staticCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const liveCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const presenterRef = useRef<DelegatedInkTrailPresenter | null>(null);
+
+  const liveCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const oneEuroFilterRef = useRef<OneEuroInkFilter>(new OneEuroInkFilter());
+  const lastLiveDirtyRectRef = useRef<DirtyRect | null>(null);
 
   const strokesRef = useRef<PdfStroke[]>([]);
   const activePointerIdRef = useRef<number | null>(null);
@@ -72,6 +80,8 @@ export function StylusCalibrationPad({ prefs, onResetPrefs }: StylusCalibrationP
   useEffect(() => {
     let active = true;
     presenterRef.current = null;
+    liveCtxRef.current = null;
+    lastLiveDirtyRectRef.current = null;
     if (prefs.delegatedInk && liveCanvasRef.current) {
       requestDelegatedInkPresenter(liveCanvasRef.current).then((p) => {
         if (active) presenterRef.current = p;
@@ -128,21 +138,46 @@ export function StylusCalibrationPad({ prefs, onResetPrefs }: StylusCalibrationP
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const tw = Math.round(dims.width * dpr);
     const th = Math.round(dims.height * dpr);
+    let resized = false;
     if (canvas.width !== tw || canvas.height !== th) {
       canvas.width = tw;
       canvas.height = th;
+      resized = true;
+      lastLiveDirtyRectRef.current = null;
     }
-    const ctx = canvas.getContext('2d', {
-      desynchronized: prefsRef.current.lowLatency,
-    });
+    let ctx = liveCtxRef.current;
+    if (!ctx || ctx.canvas !== canvas) {
+      ctx = canvas.getContext('2d', {
+        desynchronized: prefsRef.current.lowLatency,
+      });
+      liveCtxRef.current = ctx;
+    }
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, dims.width, dims.height);
 
     const active = activeStrokeRef.current;
+    const nextDirty = computeLiveDirtyRect(
+      active,
+      predictedRef.current,
+      null,
+      null,
+      0.02,
+      dims.width,
+      dims.height
+    );
+    if (!resized) {
+      const clearArea = unionDirtyRects(lastLiveDirtyRectRef.current, nextDirty);
+      if (clearArea && clearArea.w > 0 && clearArea.h > 0) {
+        ctx.clearRect(clearArea.x, clearArea.y, clearArea.w, clearArea.h);
+      } else if (!nextDirty && lastLiveDirtyRectRef.current) {
+        ctx.clearRect(0, 0, dims.width, dims.height);
+      }
+    }
+    lastLiveDirtyRectRef.current = nextDirty;
+
     if (!active) return;
 
-    drawStrokeOnCtx(ctx, active, dims.width, dims.height, prefsRef.current.strokeMode);
+    drawStrokeOnCtx(ctx, active, dims.width, dims.height, prefsRef.current.strokeMode, true);
     if (prefsRef.current.prediction && predictedRef.current.length > 0 && active.points.length > 0) {
       drawPredictedTipOnCtx(
         ctx,
@@ -239,7 +274,11 @@ export function StylusCalibrationPad({ prefs, onResetPrefs }: StylusCalibrationP
     const active = activeStrokeRef.current;
     if (!active) return;
 
-    strokesRef.current = [...strokesRef.current, active];
+    const committed: PdfStroke = {
+      ...active,
+      points: active.points.length > 4 ? simplifyStrokePoints(active.points, 0.00042) : active.points,
+    };
+    strokesRef.current = [...strokesRef.current, committed];
     activeStrokeRef.current = null;
     predictedRef.current = [];
     setStrokeCount(strokesRef.current.length);
@@ -299,13 +338,15 @@ export function StylusCalibrationPad({ prefs, onResetPrefs }: StylusCalibrationP
     lastEventTimeRef.current = e.timeStamp;
     pendingEventTimeRef.current = performance.now();
     predictedRef.current = [];
+    oneEuroFilterRef.current.reset();
+    const firstPt = oneEuroFilterRef.current.filter(rawPt, e.timeStamp, prefsRef.current.smoothing);
 
     activeStrokeRef.current = {
       id: `cal_${Date.now()}`,
       tool: 'pen',
       color: '#1D4ED8',
       width: 2.4,
-      points: [rawPt],
+      points: [firstPt],
     };
 
     if (prefsRef.current.delegatedInk && presenterRef.current) {
@@ -319,7 +360,7 @@ export function StylusCalibrationPad({ prefs, onResetPrefs }: StylusCalibrationP
       }
     }
 
-    scheduleLivePaint();
+    redrawLive();
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -361,11 +402,15 @@ export function StylusCalibrationPad({ prefs, onResetPrefs }: StylusCalibrationP
       lastEventTimeRef.current = ce.timeStamp;
 
       const rawPt = getCalibratedNormalizedPoint(ce, rect, prefsRef.current);
+      const filtered = oneEuroFilterRef.current.filter(
+        rawPt,
+        ce.timeStamp,
+        prefsRef.current.smoothing
+      );
       const last = pts[pts.length - 1];
-      const filtered = smoothInkPoint(last, rawPt, prefsRef.current.smoothing);
       const dx = filtered.x - last.x;
       const dy = filtered.y - last.y;
-      if (dx * dx + dy * dy >= 0.0000012) {
+      if (dx * dx + dy * dy >= 0.000001) {
         pts.push(filtered);
       }
     }

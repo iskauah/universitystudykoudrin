@@ -23,20 +23,27 @@ import {
 } from '../store/pdfTypes';
 import { StylusPreferences } from '../store/types';
 import {
+  computeLiveDirtyRect,
   DelegatedInkTrailPresenter,
+  DirtyRect,
+  doesEraserSweepHitStroke,
+  drawEraserCursorOnCtx,
   drawPredictedTipOnCtx,
   drawShapeOnCtx,
   drawStrokeOnCtx,
   getCalibratedNormalizedPoint,
   isPenEraserEvent,
+  OneEuroInkFilter,
   requestDelegatedInkPresenter,
-  smoothInkPoint,
+  simplifyStrokePoints,
+  unionDirtyRects,
 } from '../store/stylusEngine';
 import {
   isGlobalPenRecentlyActive,
   markGlobalPenActivity,
   pointToSegmentDistSq,
   recognizeHeldShape,
+  snapStraightHighlighter,
 } from './PdfPageCanvas';
 
 const SHEET_TEMPLATES: { id: PdfPageTemplate; label: string }[] = [
@@ -231,6 +238,13 @@ export const SideSheetCanvas = React.memo(function SideSheetCanvas({
   const liveCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const presenterRef = useRef<DelegatedInkTrailPresenter | null>(null);
 
+  const staticCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const liveCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const oneEuroFilterRef = useRef<OneEuroInkFilter>(new OneEuroInkFilter());
+  const lastLiveDirtyRectRef = useRef<DirtyRect | null>(null);
+  const lastEraserPtRef = useRef<InkPoint | null>(null);
+  const eraserCursorPtRef = useRef<InkPoint | null>(null);
+
   const activePointerIdRef = useRef<number | null>(null);
   const activePointerTypeRef = useRef<string | null>(null);
   const strokeRectRef = useRef<DOMRect | null>(null);
@@ -327,6 +341,7 @@ export const SideSheetCanvas = React.memo(function SideSheetCanvas({
   useEffect(() => {
     if (isNearViewport || activePointerIdRef.current !== null) return;
     lastStaticStateRef.current = null;
+    lastLiveDirtyRectRef.current = null;
     if (bgCanvasRef.current) {
       bgCanvasRef.current.width = 1;
       bgCanvasRef.current.height = 1;
@@ -341,10 +356,12 @@ export const SideSheetCanvas = React.memo(function SideSheetCanvas({
     }
   }, [isNearViewport]);
 
-  // Delegated Ink Trail API
+  // Delegated Ink Trail API + invalidate cached live context when canvas remounts
   useEffect(() => {
     let active = true;
     presenterRef.current = null;
+    liveCtxRef.current = null;
+    lastLiveDirtyRectRef.current = null;
     if (stylusPrefs.delegatedInk && isNearViewport && liveCanvasRef.current) {
       requestDelegatedInkPresenter(liveCanvasRef.current).then((presenter) => {
         if (active) presenterRef.current = presenter;
@@ -376,7 +393,11 @@ export const SideSheetCanvas = React.memo(function SideSheetCanvas({
         canvas.height = targetH;
         resized = true;
       }
-      const ctx = canvas.getContext('2d');
+      let ctx = staticCtxRef.current;
+      if (!ctx || ctx.canvas !== canvas) {
+        ctx = canvas.getContext('2d');
+        staticCtxRef.current = ctx;
+      }
       if (!ctx) return;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
@@ -465,7 +486,11 @@ export const SideSheetCanvas = React.memo(function SideSheetCanvas({
       const targetW = Math.round(width * dpr);
       const targetH = Math.round(height * dpr);
       if (canvas.width !== targetW || canvas.height !== targetH) return;
-      const ctx = canvas.getContext('2d');
+      let ctx = staticCtxRef.current;
+      if (!ctx || ctx.canvas !== canvas) {
+        ctx = canvas.getContext('2d');
+        staticCtxRef.current = ctx;
+      }
       if (!ctx) return;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       drawStrokeOnCtx(ctx, stroke, width, height, stylusPrefsRef.current.strokeMode);
@@ -488,7 +513,11 @@ export const SideSheetCanvas = React.memo(function SideSheetCanvas({
       const targetW = Math.round(width * dpr);
       const targetH = Math.round(height * dpr);
       if (canvas.width !== targetW || canvas.height !== targetH) return;
-      const ctx = canvas.getContext('2d');
+      let ctx = staticCtxRef.current;
+      if (!ctx || ctx.canvas !== canvas) {
+        ctx = canvas.getContext('2d');
+        staticCtxRef.current = ctx;
+      }
       if (!ctx) return;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       drawShapeOnCtx(ctx, shape, width, height);
@@ -522,27 +551,56 @@ export const SideSheetCanvas = React.memo(function SideSheetCanvas({
     }
   }, [isNearViewport, width, height, stylusPrefs.lowLatency]);
 
-  // Layer 2: Active live stroke with desynchronized ctx
+  // Layer 2: Sketchpad dirty-rect clearing + cached desynchronized 2D context
   const redrawLiveInkLayer = useCallback(() => {
     const canvas = liveCanvasRef.current;
     if (!canvas) return;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const targetW = Math.round(width * dpr);
     const targetH = Math.round(height * dpr);
+    let resized = false;
     if (canvas.width !== targetW || canvas.height !== targetH) {
       canvas.width = targetW;
       canvas.height = targetH;
+      resized = true;
+      lastLiveDirtyRectRef.current = null;
     }
-    const ctx = canvas.getContext('2d', {
-      desynchronized: stylusPrefsRef.current.lowLatency,
-    });
+
+    let ctx = liveCtxRef.current;
+    if (!ctx || ctx.canvas !== canvas) {
+      ctx = canvas.getContext('2d', {
+        desynchronized: stylusPrefsRef.current.lowLatency,
+      });
+      liveCtxRef.current = ctx;
+    }
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, width, height);
 
     const activeStroke = activeStrokeRef.current;
+    const activeShape = activeShapeRef.current;
+    const eraserPt = eraserCursorPtRef.current;
+    const nextDirty = computeLiveDirtyRect(
+      activeStroke,
+      predictedPointsRef.current,
+      activeShape,
+      eraserPt,
+      0.02,
+      width,
+      height
+    );
+
+    if (!resized) {
+      const clearArea = unionDirtyRects(lastLiveDirtyRectRef.current, nextDirty);
+      if (clearArea && clearArea.w > 0 && clearArea.h > 0) {
+        ctx.clearRect(clearArea.x, clearArea.y, clearArea.w, clearArea.h);
+      } else if (!nextDirty && lastLiveDirtyRectRef.current) {
+        ctx.clearRect(0, 0, width, height);
+      }
+    }
+    lastLiveDirtyRectRef.current = nextDirty;
+
     if (activeStroke) {
-      drawStrokeOnCtx(ctx, activeStroke, width, height, stylusPrefsRef.current.strokeMode);
+      drawStrokeOnCtx(ctx, activeStroke, width, height, stylusPrefsRef.current.strokeMode, true);
       if (
         stylusPrefsRef.current.prediction &&
         predictedPointsRef.current.length > 0 &&
@@ -558,8 +616,11 @@ export const SideSheetCanvas = React.memo(function SideSheetCanvas({
         );
       }
     }
-    if (activeShapeRef.current) {
-      drawShapeOnCtx(ctx, activeShapeRef.current, width, height);
+    if (activeShape) {
+      drawShapeOnCtx(ctx, activeShape, width, height);
+    }
+    if (eraserPt) {
+      drawEraserCursorOnCtx(ctx, eraserPt, 0.02, width, height);
     }
   }, [width, height]);
 
@@ -592,6 +653,8 @@ export const SideSheetCanvas = React.memo(function SideSheetCanvas({
       activeShapeRef.current = null;
       isErasingRef.current = false;
       erasedAnyRef.current = false;
+      lastEraserPtRef.current = null;
+      eraserCursorPtRef.current = null;
       if (rafIdRef.current !== null) {
         cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
@@ -627,46 +690,57 @@ export const SideSheetCanvas = React.memo(function SideSheetCanvas({
     }
   };
 
-  // Batched coalesced eraser: single state update per frame (zero ghost reappearances)
+  // Spatial AABB-culled swept-segment eraser (GoodNotes stroke eraser)
   const eraseAtPoints = (pts: InkPoint[]) => {
     if (pts.length === 0) return;
+    const sweepPts = lastEraserPtRef.current ? [lastEraserPtRef.current, ...pts] : pts;
+    lastEraserPtRef.current = pts[pts.length - 1];
+    eraserCursorPtRef.current = pts[pts.length - 1];
+
     const ann = annotationsRef.current;
     const hitRadius = 0.02;
     const hitSq = hitRadius * hitRadius;
 
-    const remainingStrokes = ann.strokes.filter((s) => {
-      for (const pt of pts) {
-        if (s.points.length === 1) {
-          const dx = pt.x - s.points[0].x;
-          const dy = pt.y - s.points[0].y;
-          if (dx * dx + dy * dy <= hitSq) return false;
-        } else {
-          for (let i = 1; i < s.points.length; i++) {
-            const a = s.points[i - 1];
-            const b = s.points[i];
-            if (pointToSegmentDistSq(pt.x, pt.y, a.x, a.y, b.x, b.y) <= hitSq) {
-              return false;
-            }
-          }
-        }
-      }
-      return true;
-    });
+    let sweepMinX = Infinity;
+    let sweepMinY = Infinity;
+    let sweepMaxX = -Infinity;
+    let sweepMaxY = -Infinity;
+    for (let i = 0; i < sweepPts.length; i++) {
+      const p = sweepPts[i];
+      if (p.x < sweepMinX) sweepMinX = p.x;
+      if (p.x > sweepMaxX) sweepMaxX = p.x;
+      if (p.y < sweepMinY) sweepMinY = p.y;
+      if (p.y > sweepMaxY) sweepMaxY = p.y;
+    }
+
+    const remainingStrokes = ann.strokes.filter(
+      (s) =>
+        !doesEraserSweepHitStroke(
+          s,
+          sweepPts,
+          sweepMinX,
+          sweepMinY,
+          sweepMaxX,
+          sweepMaxY,
+          hitRadius
+        )
+    );
 
     const remainingShapes = ann.shapes.filter((sh) => {
-      for (const pt of pts) {
+      const minX = Math.min(sh.x1, sh.x2) - hitRadius;
+      const maxX = Math.max(sh.x1, sh.x2) + hitRadius;
+      const minY = Math.min(sh.y1, sh.y2) - hitRadius;
+      const maxY = Math.max(sh.y1, sh.y2) + hitRadius;
+      if (maxX < sweepMinX || minX > sweepMaxX || maxY < sweepMinY || minY > sweepMaxY) {
+        return true;
+      }
+      for (const pt of sweepPts) {
         if (sh.kind === 'line' || sh.kind === 'arrow') {
           if (pointToSegmentDistSq(pt.x, pt.y, sh.x1, sh.y1, sh.x2, sh.y2) <= hitSq) {
             return false;
           }
-        } else {
-          const minX = Math.min(sh.x1, sh.x2) - hitRadius;
-          const maxX = Math.max(sh.x1, sh.x2) + hitRadius;
-          const minY = Math.min(sh.y1, sh.y2) - hitRadius;
-          const maxY = Math.max(sh.y1, sh.y2) + hitRadius;
-          if (pt.x >= minX && pt.x <= maxX && pt.y >= minY && pt.y <= maxY) {
-            return false;
-          }
+        } else if (pt.x >= minX && pt.x <= maxX && pt.y >= minY && pt.y <= maxY) {
+          return false;
         }
       }
       return true;
@@ -677,7 +751,7 @@ export const SideSheetCanvas = React.memo(function SideSheetCanvas({
       const maxChars = Math.max(...lines.map((l) => l.length), 4);
       const estW = Math.min(0.46, Math.max(0.075, (maxChars * tb.fontSize * 0.56) / 800));
       const estH = Math.max(0.032, (lines.length * tb.fontSize * 1.45) / 1100);
-      for (const pt of pts) {
+      for (const pt of sweepPts) {
         if (
           pt.x >= tb.x - hitRadius &&
           pt.x <= tb.x + estW + hitRadius &&
@@ -691,7 +765,7 @@ export const SideSheetCanvas = React.memo(function SideSheetCanvas({
     });
 
     const remainingNotes = ann.notes.filter((n) =>
-      pts.every((pt) => Math.hypot(pt.x - n.x, pt.y - n.y) > 0.032)
+      sweepPts.every((pt) => Math.hypot(pt.x - n.x, pt.y - n.y) > 0.032)
     );
 
     if (
@@ -719,6 +793,8 @@ export const SideSheetCanvas = React.memo(function SideSheetCanvas({
     activePointerIdRef.current = null;
     activePointerTypeRef.current = null;
     strokeRectRef.current = null;
+    lastEraserPtRef.current = null;
+    eraserCursorPtRef.current = null;
     clearHoldTimer();
     snappedFromHoldRef.current = false;
     predictedPointsRef.current = [];
@@ -731,6 +807,7 @@ export const SideSheetCanvas = React.memo(function SideSheetCanvas({
 
     if (isErasingRef.current) {
       isErasingRef.current = false;
+      redrawLiveInkLayer();
       if (erasedAnyRef.current) {
         onChangeAnnotations(annotationsRef.current, true);
         erasedAnyRef.current = false;
@@ -739,8 +816,15 @@ export const SideSheetCanvas = React.memo(function SideSheetCanvas({
     }
 
     if (activeStrokeRef.current) {
-      const committed = activeStrokeRef.current;
+      const rawStroke = activeStrokeRef.current;
       activeStrokeRef.current = null;
+      const committed: PdfStroke = {
+        ...rawStroke,
+        points:
+          rawStroke.points.length > 4
+            ? simplifyStrokePoints(rawStroke.points, 0.00042)
+            : rawStroke.points,
+      };
       const nextAnn: PdfPageAnnotations = {
         ...annotationsRef.current,
         strokes: [...annotationsRef.current.strokes, committed],
@@ -865,7 +949,9 @@ export const SideSheetCanvas = React.memo(function SideSheetCanvas({
     if (tool === 'eraser' || penBarrelErase) {
       isErasingRef.current = true;
       erasedAnyRef.current = false;
+      lastEraserPtRef.current = null;
       eraseAtPoints([pt]);
+      redrawLiveInkLayer();
       return;
     }
 
@@ -873,16 +959,22 @@ export const SideSheetCanvas = React.memo(function SideSheetCanvas({
       clearHoldTimer();
       snappedFromHoldRef.current = false;
       predictedPointsRef.current = [];
+      oneEuroFilterRef.current.reset();
+      const firstPt = oneEuroFilterRef.current.filter(
+        pt,
+        e.timeStamp,
+        stylusPrefsRef.current.smoothing
+      );
       const stroke: PdfStroke = {
         id: createId('stk'),
         tool,
         color,
         width: tool === 'highlighter' ? Math.max(14, strokeWidth * 5) : strokeWidth,
-        points: [pt],
+        points: [firstPt],
       };
       activeStrokeRef.current = stroke;
       updateDelegatedTrail(e.nativeEvent, stroke);
-      scheduleLiveRedraw();
+      redrawLiveInkLayer();
       return;
     }
 
@@ -899,7 +991,7 @@ export const SideSheetCanvas = React.memo(function SideSheetCanvas({
         color,
         strokeWidth: Math.max(2, strokeWidth),
       };
-      scheduleLiveRedraw();
+      redrawLiveInkLayer();
     }
   };
 
@@ -919,6 +1011,7 @@ export const SideSheetCanvas = React.memo(function SideSheetCanvas({
       e.preventDefault();
       const coalesced = e.nativeEvent.getCoalescedEvents?.() ?? [e.nativeEvent];
       eraseAtPoints(coalesced.map((ce) => getPointWithRect(ce, rect)));
+      scheduleLiveRedraw();
       return;
     }
 
@@ -931,12 +1024,12 @@ export const SideSheetCanvas = React.memo(function SideSheetCanvas({
 
       for (const ce of coalesced) {
         const rawPt = getPointWithRect(ce, rect);
-        const last = pts[pts.length - 1];
-        const filtered = smoothInkPoint(last, rawPt, smoothing);
+        const filtered = oneEuroFilterRef.current.filter(rawPt, ce.timeStamp, smoothing);
         latestPt = filtered;
+        const last = pts[pts.length - 1];
         const dx = filtered.x - last.x;
         const dy = filtered.y - last.y;
-        if (dx * dx + dy * dy >= 0.0000012) {
+        if (dx * dx + dy * dy >= 0.000001) {
           pts.push(filtered);
         }
       }
@@ -953,7 +1046,7 @@ export const SideSheetCanvas = React.memo(function SideSheetCanvas({
 
       updateDelegatedTrail(e.nativeEvent, activeStrokeRef.current);
 
-      if (autoShape && activeStrokeRef.current.tool === 'pen') {
+      if (autoShape) {
         const anchor = holdAnchorRef.current;
         const movedFromAnchor = anchor
           ? Math.hypot(latestPt.x - anchor.x, latestPt.y - anchor.y)
@@ -961,10 +1054,19 @@ export const SideSheetCanvas = React.memo(function SideSheetCanvas({
         if (!anchor || movedFromAnchor > 0.008) {
           holdAnchorRef.current = { x: latestPt.x, y: latestPt.y };
           if (holdTimerRef.current !== null) window.clearTimeout(holdTimerRef.current);
+          const holdDelay = activeStrokeRef.current.tool === 'highlighter' ? 320 : 420;
           holdTimerRef.current = window.setTimeout(() => {
             holdTimerRef.current = null;
             const currentStroke = activeStrokeRef.current;
-            if (!currentStroke || currentStroke.tool !== 'pen') return;
+            if (!currentStroke) return;
+            if (currentStroke.tool === 'highlighter') {
+              const straight = snapStraightHighlighter(currentStroke.points);
+              if (!straight) return;
+              activeStrokeRef.current = { ...currentStroke, points: straight };
+              predictedPointsRef.current = [];
+              redrawLiveInkLayer();
+              return;
+            }
             const recognized = recognizeHeldShape(currentStroke.points);
             if (!recognized) return;
             activeStrokeRef.current = null;
@@ -977,7 +1079,7 @@ export const SideSheetCanvas = React.memo(function SideSheetCanvas({
               strokeWidth: Math.max(2, currentStroke.width),
             };
             redrawLiveInkLayer();
-          }, 420);
+          }, holdDelay);
         }
       }
 
@@ -1174,7 +1276,7 @@ export const SideSheetCanvas = React.memo(function SideSheetCanvas({
         />
         <canvas
           ref={staticCanvasRef}
-          className="absolute inset-0 w-full h-full pointer-events-none"
+          className="absolute inset-0 w-full h-full pointer-events-none mix-blend-multiply"
         />
         <canvas
           key={stylusPrefs.lowLatency ? 'side-ink-low' : 'side-ink-std'}

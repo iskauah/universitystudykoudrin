@@ -639,12 +639,15 @@ export function PdfStudioModal({
     [scheduleAnnotationAutoSave]
   );
 
+  // Excalidraw / GoodNotes O(1) Structural-Sharing Undo Stack:
+  // All annotation/side-sheet updates are immutable, so snapshotting stores object refs directly
+  // with 0ms latency (zero JSON.parse/stringify main-thread stalls on pen-up) and 80-step depth.
   const pushUndoSnapshot = useCallback(() => {
     undoStackRef.current = [
-      ...undoStackRef.current.slice(-39),
+      ...undoStackRef.current.slice(-79),
       {
-        annotations: cloneAnnotationsMap(annotationsStateRef.current),
-        sideSheets: cloneSideSheetsMap(sideSheetsStateRef.current),
+        annotations: annotationsStateRef.current,
+        sideSheets: sideSheetsStateRef.current,
       },
     ];
     redoStackRef.current = [];
@@ -803,8 +806,8 @@ export function PdfStudioModal({
     if (undoStackRef.current.length === 0) return;
     const previous = undoStackRef.current.pop()!;
     redoStackRef.current.push({
-      annotations: cloneAnnotationsMap(annotationsStateRef.current),
-      sideSheets: cloneSideSheetsMap(sideSheetsStateRef.current),
+      annotations: annotationsStateRef.current,
+      sideSheets: sideSheetsStateRef.current,
     });
     annotationsStateRef.current = previous.annotations;
     sideSheetsStateRef.current = previous.sideSheets;
@@ -819,8 +822,8 @@ export function PdfStudioModal({
     if (redoStackRef.current.length === 0) return;
     const next = redoStackRef.current.pop()!;
     undoStackRef.current.push({
-      annotations: cloneAnnotationsMap(annotationsStateRef.current),
-      sideSheets: cloneSideSheetsMap(sideSheetsStateRef.current),
+      annotations: annotationsStateRef.current,
+      sideSheets: sideSheetsStateRef.current,
     });
     annotationsStateRef.current = next.annotations;
     sideSheetsStateRef.current = next.sideSheets;
@@ -838,6 +841,51 @@ export function PdfStudioModal({
     if (!scrollEl) return;
 
     const activeTouches = new Map<number, { x: number; y: number }>();
+    // GoodNotes-style kinetic momentum scroll state for 1-finger touch panning in Só Caneta mode
+    let panVelX = 0;
+    let panVelY = 0;
+    let lastPanTs = 0;
+    let didPanDrag = false;
+    let inertiaRafId: number | null = null;
+
+    const stopInertia = () => {
+      if (inertiaRafId !== null) {
+        cancelAnimationFrame(inertiaRafId);
+        inertiaRafId = null;
+      }
+      panVelX = 0;
+      panVelY = 0;
+    };
+
+    const startInertia = () => {
+      if (Math.hypot(panVelX, panVelY) < 0.08) {
+        panVelX = 0;
+        panVelY = 0;
+        return;
+      }
+      let prevTime = performance.now();
+      const step = (now: number) => {
+        if (isPenDrawingRef.current || activeTouches.size > 0) {
+          stopInertia();
+          return;
+        }
+        const dt = Math.min(32, Math.max(4, now - prevTime));
+        prevTime = now;
+        scrollEl.scrollLeft -= panVelX * dt;
+        scrollEl.scrollTop -= panVelY * dt;
+        // Exponential frame-rate-independent deceleration (natural iPadOS/GoodNotes friction)
+        const friction = Math.pow(0.925, dt / 16.67);
+        panVelX *= friction;
+        panVelY *= friction;
+        if (Math.hypot(panVelX, panVelY) < 0.04) {
+          stopInertia();
+          return;
+        }
+        inertiaRafId = requestAnimationFrame(step);
+      };
+      inertiaRafId = requestAnimationFrame(step);
+    };
+
     let pinchState: {
       startDist: number;
       startZoom: number;
@@ -885,11 +933,15 @@ export function PdfStudioModal({
     };
 
     const onPointerDown = (e: PointerEvent) => {
+      // Stop any ongoing kinetic momentum scroll immediately when pen or finger touches down
+      stopInertia();
       if (e.pointerType !== 'touch') return;
       // Never process finger gestures while the physical stylus is actively drawing
       if (isPenDrawingRef.current) return;
 
       activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      didPanDrag = false;
+      lastPanTs = performance.now();
 
       // Start two-finger pinch-to-zoom ONLY in Modo Tela Limpa (focusCanvas === true)
       if (activeTouches.size === 2 && focusCanvasRef.current) {
@@ -928,6 +980,7 @@ export function PdfStudioModal({
       // Cancel any ongoing touch pan/pinch immediately if the physical stylus begins drawing
       if (isPenDrawingRef.current) {
         activeTouches.clear();
+        stopInertia();
         if (pinchState) resetPinchVisuals();
         return;
       }
@@ -964,10 +1017,16 @@ export function PdfStudioModal({
         return;
       }
 
-      // Case B: Smooth 1-finger touch scroll while in Só Caneta / Palma Auto
+      // Case B: Smooth 1-finger touch scroll with velocity tracking for kinetic momentum
       if (activeTouches.size === 1 && !pinchState && isTouchRejectedForDrawing()) {
         scrollEl.scrollLeft -= dx;
         scrollEl.scrollTop -= dy;
+        const nowTs = performance.now();
+        const dt = Math.max(4, Math.min(64, nowTs - lastPanTs));
+        lastPanTs = nowTs;
+        panVelX = panVelX * 0.45 + (dx / dt) * 0.55;
+        panVelY = panVelY * 0.45 + (dy / dt) * 0.55;
+        didPanDrag = true;
       }
     };
 
@@ -977,6 +1036,8 @@ export function PdfStudioModal({
       activeTouches.delete(e.pointerId);
 
       if (pinchState && activeTouches.size < 2) {
+        didPanDrag = false;
+        stopInertia();
         const committedZoom = pinchState.liveZoom;
         const ratio = committedZoom / pinchState.startZoom;
         const rect = scrollEl.getBoundingClientRect();
@@ -1004,11 +1065,47 @@ export function PdfStudioModal({
           scrollEl.scrollTop = Math.max(0, targetScrollTop);
           updateZoomLabelsDirect(zoomRef.current);
         }
+        return;
       }
+
+      // Launch smooth kinetic momentum glide when single finger lifts after scrolling
+      if (activeTouches.size === 0 && didPanDrag && !isPenDrawingRef.current) {
+        didPanDrag = false;
+        if (performance.now() - lastPanTs < 90) {
+          startInertia();
+        } else {
+          stopInertia();
+        }
+      }
+    };
+
+    // Excalidraw-style smooth Ctrl + Wheel / Trackpad pinch zoom anchored around cursor
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      stopInertia();
+      const prevZoom = zoomRef.current;
+      const factor = Math.exp(-e.deltaY * 0.0022);
+      const nextZoom = clampZoom(prevZoom * factor);
+      if (Math.abs(nextZoom - prevZoom) < 0.01) return;
+
+      const rect = scrollEl.getBoundingClientRect();
+      const pointerX = e.clientX - rect.left;
+      const pointerY = e.clientY - rect.top;
+      const contentX = scrollEl.scrollLeft + pointerX;
+      const contentY = scrollEl.scrollTop + pointerY;
+      const ratio = nextZoom / prevZoom;
+
+      setZoom(nextZoom);
+      requestAnimationFrame(() => {
+        scrollEl.scrollLeft = Math.max(0, contentX * ratio - pointerX);
+        scrollEl.scrollTop = Math.max(0, contentY * ratio - pointerY);
+      });
     };
 
     const handleWindowBlur = () => {
       activeTouches.clear();
+      stopInertia();
       if (pinchState) resetPinchVisuals();
     };
 
@@ -1024,14 +1121,17 @@ export function PdfStudioModal({
     scrollEl.addEventListener('pointerdown', onPointerDown, { capture: true, passive: true });
     scrollEl.addEventListener('pointermove', onPointerMove, { passive: false });
     scrollEl.addEventListener('touchmove', onTouchMove, { passive: false });
+    scrollEl.addEventListener('wheel', onWheel, { passive: false });
     window.addEventListener('pointerup', finishTouch, { passive: true });
     window.addEventListener('pointercancel', finishTouch, { passive: true });
     window.addEventListener('blur', handleWindowBlur);
 
     return () => {
+      stopInertia();
       scrollEl.removeEventListener('pointerdown', onPointerDown, { capture: true });
       scrollEl.removeEventListener('pointermove', onPointerMove);
       scrollEl.removeEventListener('touchmove', onTouchMove);
+      scrollEl.removeEventListener('wheel', onWheel);
       window.removeEventListener('pointerup', finishTouch);
       window.removeEventListener('pointercancel', finishTouch);
       window.removeEventListener('blur', handleWindowBlur);
